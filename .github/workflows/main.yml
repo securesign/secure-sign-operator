@@ -181,32 +181,6 @@ jobs:
           podman build ${{ env.OCP_VERSION }}/rhtas-operator -f catalog.Dockerfile -t $CATALOG_IMG
           podman push $CATALOG_IMG
 
-  build-tufcli:
-    name: Build-tufcli
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout tufcli source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: "securesign/tufcli"
-          path: tufcli
-
-      - name: Install Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-
-      - name: Build
-        run: cd tufcli && CGO_ENABLED=0 go build -o /tmp/tufcli .
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: tufcli
-          path: /tmp/tufcli
-          retention-days: 1
-          if-no-files-found: error
-
   test-kind:
     name: Test kind deployment
     runs-on: ubuntu-24.04
@@ -215,7 +189,6 @@ jobs:
       packages: read
     needs:
     - build-operator
-    - build-tufcli
     steps:
       - name: Checkout source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -224,17 +197,6 @@ jobs:
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: ${{ env.GO_VERSION }}
-
-      - name: Download tufcli
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: tufcli
-          path: /tmp/tufcli
-
-      - name: Make tufcli executable
-        run: chmod +x /tmp/tufcli/tufcli
-
-      - run: echo "/tmp/tufcli" >> $GITHUB_PATH
 
       - name: Log in to GitHub Container Registry
         uses: redhat-actions/podman-login@4934294ad0449894bcd1e9f191899d7292469603 # v1.7
@@ -730,6 +692,7 @@ jobs:
           kubectl create -f config/samples/rhtas_v1_securesign.yaml -n ${{ env.TEST_NAMESPACE }}
           sleep 1
           kubectl wait --for=condition=Ready securesign/securesign-sample --timeout=5m -n ${{ env.TEST_NAMESPACE }}
+          kubectl wait --for=condition=trustroot-synced tuf/securesign-sample --timeout=5m -n ${{ env.TEST_NAMESPACE }}
 
       - name: Run tests
         env:
@@ -794,7 +757,6 @@ jobs:
       id-token: write
     needs:
       - build-operator-coverage
-      - build-tufcli
     steps:
       - name: Checkout source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -808,17 +770,6 @@ jobs:
         run: |
           go install github.com/konflux-ci/coverport/cli@latest
           mv "$(go env GOPATH)/bin/cli" "$(go env GOPATH)/bin/coverport"
-
-      - name: Download tufcli
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: tufcli
-          path: /tmp/tufcli
-
-      - name: Make tufcli executable
-        run: chmod +x /tmp/tufcli/tufcli
-
-      - run: echo "/tmp/tufcli" >> $GITHUB_PATH
 
       - name: Log in to GitHub Container Registry
         uses: redhat-actions/podman-login@4934294ad0449894bcd1e9f191899d7292469603 # v1.7

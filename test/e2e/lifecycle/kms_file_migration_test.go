@@ -5,9 +5,6 @@ package lifecycle
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,12 +17,9 @@ import (
 	fulcioActions "github.com/securesign/operator/internal/controller/fulcio/actions"
 	rekorActions "github.com/securesign/operator/internal/controller/rekor/actions"
 	tsaActions "github.com/securesign/operator/internal/controller/tsa/actions"
-	tufAction "github.com/securesign/operator/internal/controller/tuf/constants"
-	"github.com/securesign/operator/internal/labels"
 	"github.com/securesign/operator/internal/utils/kubernetes"
 	"github.com/securesign/operator/test/e2e/support"
 	"github.com/securesign/operator/test/e2e/support/condition"
-	testKubernetes "github.com/securesign/operator/test/e2e/support/kubernetes"
 	"github.com/securesign/operator/test/e2e/support/postgresql"
 	"github.com/securesign/operator/test/e2e/support/steps"
 	"github.com/securesign/operator/test/e2e/support/tas"
@@ -36,10 +30,10 @@ import (
 	"github.com/securesign/operator/test/e2e/support/tas/rekor"
 	"github.com/securesign/operator/test/e2e/support/tas/securesign"
 	"github.com/securesign/operator/test/e2e/support/tas/tsa"
+	"github.com/securesign/operator/test/e2e/support/tas/tuf"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/config"
 )
 
 // failedMountEvent returns the message of the first FailedMount event found for
@@ -113,22 +107,14 @@ var _ = Describe("Securesign KMS-to-file signer migration", Ordered, func() {
 		oldFulcioCertBytes, oldTsaCertBytes, oldRekorPub []byte
 		newFulcioCertBytes, newTsaCertBytes, newRekorPub []byte
 		newFulcioCA, newTsaChain                         string
-		tufRepoWorkdir                                   string
 
 		// Customer-created replacement material for the return from KMS.
 		newFulcioSecret = "new-fulcio-cert"
 		newTsaSecret    = "new-tsa-cert"
 		newRekorSecret  = "new-rekor-signer"
 
-		tufPod      v1.Pod
 		localCosign *cosign.LocalCosign
 	)
-
-	BeforeAll(func() {
-		if _, err := exec.LookPath("tufcli"); err != nil {
-			Skip("tufcli command not found")
-		}
-	})
 
 	BeforeAll(steps.DetectAndConfigureFIPS(cli, func(enabled bool) {
 		fipsEnabled = enabled
@@ -462,68 +448,9 @@ var _ = Describe("Securesign KMS-to-file signer migration", Ordered, func() {
 		tas.VerifyAllComponents(ctx, cli, s, !fipsEnabled, true)
 	})
 
-	// TUF is not kept in sync automatically -- it only reflects whatever was
-	// captured at tuf-repository-init time, so the manual tufcli dance below
-	// is genuinely required, not a workaround. Mirrors
-	// lifecycle/key_rotation_test.go's "Update TUF repository" flow.
 	Describe("Update TUF repository", func() {
-		var certs string
-
-		It("downloads the TUF repository", func(ctx SpecContext) {
-			var err error
-			certs, err = os.MkdirTemp(os.TempDir(), "certs")
-			Expect(err).ToNot(HaveOccurred())
-
-			tufRepoWorkdir, err = os.MkdirTemp(os.TempDir(), "tuf-repo")
-			Expect(err).ToNot(HaveOccurred())
-
-			tufKeys := &v1.Secret{}
-			Expect(os.Mkdir(filepath.Join(tufRepoWorkdir, "keys"), 0777)).To(Succeed())
-			Expect(cli.Get(ctx, client.ObjectKey{Name: "tuf-root-keys", Namespace: namespace.Name}, tufKeys)).To(Succeed())
-			for k, v := range tufKeys.Data {
-				Expect(os.WriteFile(filepath.Join(tufRepoWorkdir, "keys", k), v, 0644)).To(Succeed())
-			}
-
-			Expect(os.Mkdir(filepath.Join(tufRepoWorkdir, "tuf-repo"), 0777)).To(Succeed())
-			tufPodList := &v1.PodList{}
-			Expect(cli.List(ctx, tufPodList, client.InNamespace(namespace.Name), client.MatchingLabels{labels.LabelAppName: tufAction.DeploymentName})).To(Succeed())
-			Expect(tufPodList.Items).To(HaveLen(1))
-			tufPod = tufPodList.Items[0]
-
-			Expect(testKubernetes.CopyFromPod(ctx, tufPod, "/var/www/html", filepath.Join(tufRepoWorkdir, "tuf-repo"))).To(Succeed())
-		})
-
-		It("resolves service URLs", func(ctx SpecContext) {
-			s = securesign.Get(ctx, cli, namespace.Name, s.Name)
-			Expect(s.Status.FulcioStatus.URL).ToNot(BeEmpty())
-			Expect(s.Status.RekorStatus.URL).ToNot(BeEmpty())
-			Expect(s.Status.TufStatus.URL).ToNot(BeEmpty())
-			Expect(s.Status.TSAStatus.URL).ToNot(BeEmpty())
-		})
-
-		It("syncs the fulcio target", func(ctx SpecContext) {
-			Expect(os.WriteFile(certs+"/fulcio_v1.crt.pem", oldFulcioCertBytes, 0644)).To(Succeed())
-			Expect(os.WriteFile(certs+"/new-fulcio.cert.pem", newFulcioCertBytes, 0644)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("fulcio", "fulcio_v1.crt.pem", s.Status.FulcioStatus.URL, tufRepoWorkdir, true)...)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("fulcio", "new-fulcio.cert.pem", s.Status.FulcioStatus.URL, tufRepoWorkdir, false)...)).To(Succeed())
-		})
-
-		It("syncs the rekor target", func(ctx SpecContext) {
-			Expect(os.WriteFile(certs+"/rekor.pub", oldRekorPub, 0644)).To(Succeed())
-			Expect(os.WriteFile(certs+"/new-rekor.pub", newRekorPub, 0644)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("rekor", "rekor.pub", s.Status.RekorStatus.URL, tufRepoWorkdir, true)...)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("rekor", "new-rekor.pub", s.Status.RekorStatus.URL, tufRepoWorkdir, false)...)).To(Succeed())
-		})
-
-		It("syncs the tsa target", func(ctx SpecContext) {
-			Expect(os.WriteFile(certs+"/tsa.certchain.pem", oldTsaCertBytes, 0644)).To(Succeed())
-			Expect(os.WriteFile(certs+"/new-tsa.certchain.pem", newTsaCertBytes, 0644)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("tsa", "tsa.certchain.pem", s.Status.TSAStatus.URL, tufRepoWorkdir, true)...)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("tsa", "new-tsa.certchain.pem", s.Status.TSAStatus.URL, tufRepoWorkdir, false)...)).To(Succeed())
-		})
-
-		It("uploads the TUF repository back", func(ctx SpecContext) {
-			Expect(testKubernetes.CopyToPod(ctx, config.GetConfigOrDie(), tufPod, filepath.Join(tufRepoWorkdir, "tuf-repo"), "/var/www/html")).To(Succeed())
+		It("Rotate the TUF repository", func(ctx SpecContext) {
+			tuf.RotateTufRepository(ctx, cli, namespace.Name, s.Name, rhtasv1.TufKeyFulcio, rhtasv1.TufKeyRekor, rhtasv1.TufKeyTSA)
 		})
 	})
 
@@ -583,12 +510,6 @@ var _ = Describe("Securesign KMS-to-file signer migration", Ordered, func() {
 		})
 	})
 
-	var (
-		secondKmsFulcioCert []byte
-		secondKmsTsaCert    []byte
-		secondKmsRekorPub   []byte
-	)
-
 	It("Fulcio comes back Ready with the KMS-backed cert again", func(ctx SpecContext) {
 		Eventually(func() bool {
 			f := fulcio.Get(ctx, cli, namespace.Name, s.Name)
@@ -601,8 +522,7 @@ var _ = Describe("Securesign KMS-to-file signer migration", Ordered, func() {
 		Expect(f.Status.Certificate.CARef).ToNot(BeNil())
 		Expect(f.Status.Certificate.CARef.Name).ToNot(Equal(newFulcioCA))
 		Expect(f.Status.Certificate.CARef.Name).To(Equal(openbao.CertChainSecretName(openbao.FulcioKeyNameV2)))
-		var err error
-		secondKmsFulcioCert, err = kubernetes.GetSecretData(ctx, cli, namespace.Name, f.Status.Certificate.CARef)
+		secondKmsFulcioCert, err := kubernetes.GetSecretData(ctx, cli, namespace.Name, f.Status.Certificate.CARef)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(secondKmsFulcioCert).ToNot(BeEmpty())
 	})
@@ -619,8 +539,7 @@ var _ = Describe("Securesign KMS-to-file signer migration", Ordered, func() {
 		Expect(t.Status.Signer.CertificateChainRef).ToNot(BeNil())
 		Expect(t.Status.Signer.CertificateChainRef.Name).ToNot(Equal(newTsaChain))
 		Expect(t.Status.Signer.CertificateChainRef.Name).To(Equal(openbao.CertChainSecretName(openbao.TsaKeyNameV2)))
-		var err error
-		secondKmsTsaCert, err = kubernetes.GetSecretData(ctx, cli, namespace.Name, t.Status.Signer.CertificateChainRef)
+		secondKmsTsaCert, err := kubernetes.GetSecretData(ctx, cli, namespace.Name, t.Status.Signer.CertificateChainRef)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(secondKmsTsaCert).ToNot(BeEmpty())
 	})
@@ -636,7 +555,6 @@ var _ = Describe("Securesign KMS-to-file signer migration", Ordered, func() {
 		Expect(r.Status.PublicKey).ToNot(BeEmpty())
 		Expect(r.Status.PublicKey).ToNot(Equal(string(oldRekorPub)))
 		Expect(r.Status.PublicKey).ToNot(Equal(string(newRekorPub)))
-		secondKmsRekorPub = []byte(r.Status.PublicKey)
 	})
 
 	It("all components remain Ready end-to-end after migrating back to KMS mode", func(ctx SpecContext) {
@@ -645,38 +563,11 @@ var _ = Describe("Securesign KMS-to-file signer migration", Ordered, func() {
 	})
 
 	Describe("Sync TUF after migrating back to KMS mode", func() {
-		var certs string
 
-		BeforeAll(func() {
-			var err error
-			certs, err = os.MkdirTemp(os.TempDir(), "certs")
-			Expect(err).ToNot(HaveOccurred())
+		It("Rotate the TUF repository", func(ctx SpecContext) {
+			tuf.RotateTufRepository(ctx, cli, namespace.Name, s.Name, rhtasv1.TufKeyFulcio, rhtasv1.TufKeyRekor, rhtasv1.TufKeyTSA)
 		})
 
-		It("syncs the fulcio target", func(ctx SpecContext) {
-			Expect(os.WriteFile(certs+"/new-fulcio.cert.pem", newFulcioCertBytes, 0644)).To(Succeed())
-			Expect(os.WriteFile(certs+"/new-fulcio-kms2.cert.pem", secondKmsFulcioCert, 0644)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("fulcio", "new-fulcio.cert.pem", s.Status.FulcioStatus.URL, tufRepoWorkdir, true)...)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("fulcio", "new-fulcio-kms2.cert.pem", s.Status.FulcioStatus.URL, tufRepoWorkdir, false)...)).To(Succeed())
-		})
-
-		It("syncs the rekor target", func(ctx SpecContext) {
-			Expect(os.WriteFile(certs+"/new-rekor.pub", newRekorPub, 0644)).To(Succeed())
-			Expect(os.WriteFile(certs+"/new-rekor-kms2.pub", secondKmsRekorPub, 0644)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("rekor", "new-rekor.pub", s.Status.RekorStatus.URL, tufRepoWorkdir, true)...)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("rekor", "new-rekor-kms2.pub", s.Status.RekorStatus.URL, tufRepoWorkdir, false)...)).To(Succeed())
-		})
-
-		It("syncs the tsa target", func(ctx SpecContext) {
-			Expect(os.WriteFile(certs+"/new-tsa.certchain.pem", newTsaCertBytes, 0644)).To(Succeed())
-			Expect(os.WriteFile(certs+"/new-tsa-kms2.certchain.pem", secondKmsTsaCert, 0644)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("tsa", "new-tsa.certchain.pem", s.Status.TSAStatus.URL, tufRepoWorkdir, true)...)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("tsa", "new-tsa-kms2.certchain.pem", s.Status.TSAStatus.URL, tufRepoWorkdir, false)...)).To(Succeed())
-		})
-
-		It("uploads the TUF repository back", func(ctx SpecContext) {
-			Expect(testKubernetes.CopyToPod(ctx, config.GetConfigOrDie(), tufPod, filepath.Join(tufRepoWorkdir, "tuf-repo"), "/var/www/html")).To(Succeed())
-		})
 	})
 
 	It("signs a third image and confirms all three generations still verify (full backward compatibility)", func(ctx SpecContext) {

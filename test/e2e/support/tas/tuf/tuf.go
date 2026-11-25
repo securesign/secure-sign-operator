@@ -3,45 +3,35 @@ package tuf
 import (
 	"context"
 	"fmt"
-	"maps"
-	"strings"
-	"time"
+	"slices"
 
 	. "github.com/onsi/gomega"
 	rhtasv1 "github.com/securesign/operator/api/v1"
-	"github.com/securesign/operator/internal/annotations"
-	"github.com/securesign/operator/internal/controller/traits"
 	"github.com/securesign/operator/internal/controller/tuf/constants"
-	utils2 "github.com/securesign/operator/internal/controller/tuf/utils"
+	"github.com/securesign/operator/internal/controller/tuf/trustroot"
 	"github.com/securesign/operator/internal/labels"
-	"github.com/securesign/operator/internal/utils/kubernetes"
-	"github.com/securesign/operator/internal/utils/kubernetes/job"
 	"github.com/securesign/operator/test/e2e/support/condition"
-	"github.com/securesign/operator/test/e2e/support/tas/ctlog"
-	"github.com/securesign/operator/test/e2e/support/tas/fulcio"
-	"github.com/securesign/operator/test/e2e/support/tas/rekor"
 	"github.com/securesign/operator/test/e2e/support/tas/securesign"
-	"github.com/securesign/operator/test/e2e/support/tas/tsa"
-	appsv1 "k8s.io/api/apps/v1"
-	v12 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	batchv1ac "k8s.io/client-go/applyconfigurations/batch/v1"
-	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func Verify(ctx context.Context, cli client.Client, namespace string, name string) {
-	Eventually(Get).WithContext(ctx).
-		WithArguments(cli, namespace, name).
-		Should(
-			And(
-				Not(BeNil()),
-				WithTransform(condition.IsReady, BeTrue()),
-			))
+	Eventually(func(g Gomega, ctx context.Context) {
+		instance := &rhtasv1.Tuf{}
+		g.Expect(cli.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, instance)).To(Succeed())
+		g.Expect(condition.IsReady(instance)).To(BeTrue(), "TUF is not Ready")
+		synced := meta.FindStatusCondition(instance.Status.Conditions, constants.TrustRootSynced)
+		g.Expect(synced).ToNot(BeNil(), "missing %s condition", constants.TrustRootSynced)
+		g.Expect(synced.Status).To(Equal(metav1.ConditionTrue), "%s: %s", synced.Reason, synced.Message)
+		g.Expect(synced.ObservedGeneration).To(Equal(instance.Generation), "%s observed generation", constants.TrustRootSynced)
+	}).WithContext(ctx).Should(Succeed())
 
 	Eventually(condition.DeploymentIsRunning).WithContext(ctx).
 		WithArguments(cli, namespace, constants.ComponentName).
@@ -57,7 +47,6 @@ func Get(ctx context.Context, cli client.Client, ns string, name string) *rhtasv
 		return nil
 	}
 	return instance
-
 }
 
 func GetServerPod(ctx context.Context, cli client.Client, ns string) *v1.Pod {
@@ -71,87 +60,125 @@ func GetServerPod(ctx context.Context, cli client.Client, ns string) *v1.Pod {
 	return nil
 }
 
-func RefreshTufRepository(ctx context.Context, cli client.Client, ns string, name string) {
-	tufDeployment := &appsv1.Deployment{}
-	Eventually(func(g Gomega, ctx context.Context) error {
-		g.Expect(cli.Get(ctx, types.NamespacedName{Namespace: ns, Name: constants.DeploymentName}, tufDeployment)).To(Succeed())
+// RotateTufRepository bumps the active binding and retains an expired copy of
+// the published entry for each listed component. An empty list is a no-op.
+func RotateTufRepository(ctx context.Context, cli client.Client, namespace string, name string, components ...trustroot.ComponentKey) {
+	if len(components) == 0 {
+		return
+	}
+	Expect(components).To(HaveEach(BeElementOf(trustroot.CTFE, trustroot.Rekor, trustroot.Fulcio, trustroot.TSA)))
 
-		// pause deployment reconciliation
-		if tufDeployment.Annotations == nil {
-			tufDeployment.Annotations = make(map[string]string)
-		}
-		tufDeployment.Annotations[annotations.PausedReconciliation] = "true"
-
-		// scale deployment down to release PV
-		tufDeployment.Spec.Replicas = ptr.To(int32(0))
-		return cli.Update(ctx, tufDeployment)
-	}).WithContext(ctx).WithTimeout(1 * time.Second).Should(Succeed())
-
-	t := Get(ctx, cli, ns, name)
+	now := metav1.Now()
+	t := Get(ctx, cli, namespace, name)
 	Expect(t).ToNot(BeNil())
+	Expect(meta.IsStatusConditionTrue(t.Status.Conditions, constants.TrustRootSynced)).To(BeTrue())
+	Expect(t.Status.TrustRoot).ToNot(BeNil())
+	Expect(t.Status.TrustRoot.Published).ToNot(BeNil())
 
-	if len(t.Spec.Ctlog) == 0 {
-		t.Spec.Ctlog = []rhtasv1.TrustRootBinding{{}}
-	}
-	t.Spec.Ctlog[0].URL = ctlog.Get(ctx, cli, ns, name).Status.URL
+	nextVersion := t.Status.TrustRoot.PublishedTargetsVersion + 1
+	published := t.Status.TrustRoot.Published.DeepCopy()
 
-	if len(t.Spec.Fulcio) == 0 {
-		t.Spec.Fulcio = []rhtasv1.TrustRootBindingWithOIDC{{}}
-	}
-	t.Spec.Fulcio[0].URL = fulcio.Get(ctx, cli, ns, name).Status.URL
+	Eventually(func(g Gomega) error {
+		s := securesign.Get(ctx, cli, namespace, name)
+		g.Expect(s).ToNot(BeNil())
 
-	if len(t.Spec.Rekor) == 0 {
-		t.Spec.Rekor = []rhtasv1.TrustRootBinding{{}}
-	}
-	t.Spec.Rekor[0].URL = rekor.Get(ctx, cli, ns, name).Status.URL
+		spec := &s.Spec.Tuf
+		if slices.Contains(components, trustroot.CTFE) {
+			spec.Ctlog = rotateBindings(g, spec.Ctlog, published.Ctlog, rhtasv1.TufKeyCTFE, nextVersion, now)
+		}
+		if slices.Contains(components, trustroot.Rekor) {
+			spec.Rekor = rotateBindings(g, spec.Rekor, published.Rekor, rhtasv1.TufKeyRekor, nextVersion, now)
+		}
+		if slices.Contains(components, trustroot.Fulcio) {
+			spec.Fulcio = rotateFulcioBindings(g, spec.Fulcio, published.Fulcio, rhtasv1.TufKeyFulcio, nextVersion, now)
+		}
+		if slices.Contains(components, trustroot.TSA) {
+			g.Expect(spec.Tsa).ToNot(BeNil())
+			tsa := rotateBindings(g, *spec.Tsa, published.Tsa, rhtasv1.TufKeyTSA, nextVersion, now)
+			spec.Tsa = &tsa
+		}
+		return cli.Update(ctx, s)
+	}).Should(Succeed())
 
-	if t.Spec.Tsa == nil || len(*t.Spec.Tsa) == 0 {
-		t.Spec.Tsa = &[]rhtasv1.TrustRootBinding{{}}
-	}
-	(*t.Spec.Tsa)[0].URL = tsa.Get(ctx, cli, ns, name).Status.URL
-	refreshJob, err := kubernetes.Create(ctx, cli, refreshTufJob(ctx, cli, t))
-	Expect(err).To(Succeed())
+	Eventually(func(g Gomega) bool {
+		t = Get(ctx, cli, namespace, name)
+		g.Expect(t).ToNot(BeNil())
+		return meta.IsStatusConditionTrue(t.Status.Conditions, constants.TrustRootSynced)
+	}).Should(BeFalse())
 
-	Eventually(func(g Gomega, ctx context.Context) bool {
-		found := &v12.Job{}
-		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(refreshJob), found)).To(Succeed())
-		return job.IsCompleted(*found) && !job.IsFailed(*found)
-	}).WithContext(ctx).Should(BeTrue())
+	Eventually(func(g Gomega) bool {
+		t = Get(ctx, cli, namespace, name)
+		g.Expect(t).ToNot(BeNil())
+		return meta.IsStatusConditionTrue(t.Status.Conditions, constants.TrustRootSynced)
+	}).Should(BeTrue())
 
-	// unpause reconciliation
-	Eventually(func(g Gomega, ctx context.Context) error {
-		g.Expect(cli.Get(ctx, types.NamespacedName{Namespace: ns, Name: constants.DeploymentName}, tufDeployment)).To(Succeed())
-		tufDeployment.Annotations[annotations.PausedReconciliation] = "false"
-		return cli.Update(ctx, tufDeployment)
-	},
-	).WithContext(ctx).WithTimeout(1 * time.Second).Should(Succeed())
-
-	// wait for controller to start loop again
-	time.Sleep(5 * time.Second)
+	Expect(t.Status.TrustRoot).ToNot(BeNil())
+	Expect(t.Status.TrustRoot.PublishedTargetsVersion).To(Equal(nextVersion))
 }
 
-func refreshTufJob(ctx context.Context, cli client.Client, instance *rhtasv1.Tuf) *batchv1ac.JobApplyConfiguration {
-	l := maps.Clone(instance.Labels)
-	l[labels.LabelAppComponent] = "test"
-	jobConfig, err := traits.Apply(
-		batchv1ac.Job("", instance.Namespace).WithGenerateName("tuf-refresh-"),
-		traits.Labels[*batchv1ac.JobApplyConfiguration](l),
-		utils2.EnsureTufInitJob(ctx, cli, instance),
-		traits.WithJobPodSpecTraits(
-			traits.SecurityContexts(utils2.TufInitContainerName),
-			traits.ServiceAccount(constants.RBACInitJobName),
-			func(podSpec *corev1ac.PodSpecApplyConfiguration) error {
-				container := kubernetes.FindContainerByName(podSpec, utils2.TufInitContainerName)
-				if container == nil {
-					return fmt.Errorf("TUF init container is not configured")
-				}
-				container.Args = []string{"rm -rf /var/run/target/* && " + strings.Join(container.Args, " ")}
-				return nil
-			},
-		),
-	)
-	Expect(err).To(Succeed())
-	return jobConfig
+func rotateBindings(g Gomega, spec, published []rhtasv1.TrustRootBinding, base string, version int64, now metav1.Time) []rhtasv1.TrustRootBinding {
+	si, pi := activeIndexes(g, spec, published)
+	g.Expect(published[pi].Ref).To(BeNil())
+	expired := published[pi].DeepCopy()
+	expired.ValidFor = &rhtasv1.ValidFor{End: ptr.To(now)}
+
+	g.Expect(spec[si].Ref).ToNot(BeNil())
+	spec[si].TargetName = fmt.Sprintf("%s-v%d", base, version)
+	spec[si].ValidFor = &rhtasv1.ValidFor{Start: ptr.To(now)}
+	return append(spec, *expired)
+}
+
+func rotateFulcioBindings(g Gomega, spec, published []rhtasv1.TrustRootBindingWithOIDC, base string, version int64, now metav1.Time) []rhtasv1.TrustRootBindingWithOIDC {
+	specFlat := make([]rhtasv1.TrustRootBinding, len(spec))
+	pubFlat := make([]rhtasv1.TrustRootBinding, len(published))
+	for i := range spec {
+		specFlat[i] = spec[i].TrustRootBinding
+	}
+	for i := range published {
+		pubFlat[i] = published[i].TrustRootBinding
+	}
+	si, pi := activeIndexes(g, specFlat, pubFlat)
+
+	g.Expect(published[pi].Ref).To(BeNil())
+	expired := published[pi].DeepCopy()
+	expired.ValidFor = &rhtasv1.ValidFor{End: ptr.To(now)}
+
+	g.Expect(spec[si].Ref).ToNot(BeNil())
+	spec[si].TargetName = fmt.Sprintf("%s-v%d", base, version)
+	spec[si].ValidFor = &rhtasv1.ValidFor{Start: ptr.To(now)}
+	return append(spec, *expired)
+}
+
+func activeIndexes(g Gomega, spec, published []rhtasv1.TrustRootBinding) (specIdx, pubIdx int) {
+	g.Expect(spec).ToNot(BeEmpty())
+	g.Expect(published).ToNot(BeEmpty())
+	specIdx = activeIndex(spec)
+	g.Expect(specIdx).To(BeNumerically(">=", 0), "no active Spec binding")
+	pubIdx = matchPublished(published, spec[specIdx].TargetName)
+	g.Expect(pubIdx).To(BeNumerically(">=", 0), "no published active binding")
+	return
+}
+
+func isExpired(b rhtasv1.TrustRootBinding) bool {
+	return b.ValidFor != nil && b.ValidFor.End != nil
+}
+
+func activeIndex(bindings []rhtasv1.TrustRootBinding) int {
+	if i := slices.IndexFunc(bindings, func(b rhtasv1.TrustRootBinding) bool {
+		return !isExpired(b) && b.Ref != nil
+	}); i >= 0 {
+		return i
+	}
+	return slices.IndexFunc(bindings, func(b rhtasv1.TrustRootBinding) bool { return !isExpired(b) })
+}
+
+func matchPublished(published []rhtasv1.TrustRootBinding, targetName string) int {
+	if i := slices.IndexFunc(published, func(b rhtasv1.TrustRootBinding) bool {
+		return !isExpired(b) && b.TargetName == targetName
+	}); i >= 0 {
+		return i
+	}
+	return slices.IndexFunc(published, func(b rhtasv1.TrustRootBinding) bool { return !isExpired(b) })
 }
 
 func SetTufReplicaCount(ctx context.Context, cli client.Client, namespace, securesignDeploymentName string, replicaCount int32) {

@@ -109,14 +109,6 @@ var _ = Describe("TUF", func() {
 					To(MatchError(ContainSubstring("should be less than or equal to 65535")))
 			})
 
-			It("more than one ctlog binding is rejected", func() {
-				invalidObject := generateMinimalTuf("too-many-ctlog")
-				invalidObject.Spec.Ctlog = []TrustRootBinding{{}, {}}
-				Expect(apierrors.IsInvalid(k8sClient.Create(context.Background(), invalidObject))).To(BeTrue())
-				Expect(k8sClient.Create(context.Background(), invalidObject)).
-					To(MatchError(ContainSubstring("Too many")))
-			})
-
 			When("service URL validation", func() {
 				It("rejects ctlog without scheme", func() {
 					obj := generateMinimalTuf("ctlog-no-scheme")

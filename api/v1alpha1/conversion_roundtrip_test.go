@@ -20,6 +20,7 @@ package v1alpha1
 
 import (
 	"testing"
+	"time"
 
 	rhtasv1 "github.com/securesign/operator/api/v1"
 	utilconversion "github.com/securesign/operator/internal/conversion"
@@ -27,6 +28,7 @@ import (
 	tfuzzer "github.com/securesign/operator/internal/testing/fuzzer"
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/apitesting/fuzzer"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	runtimeserializer "k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/utils/ptr"
@@ -97,14 +99,37 @@ func randServiceReference(c randfill.Continue, urlFunc func(c randfill.Continue,
 	}
 }
 
-// randTrustRootBinding wraps randServiceReference, adding a random optional SecretRef.
-func randTrustRootBinding(c randfill.Continue, urlFunc func(c randfill.Continue, withPort bool) string) rhtasv1.TrustRootBinding {
-	b := rhtasv1.TrustRootBinding{ServiceReference: randServiceReference(c, urlFunc)}
-	if c.Bool() {
+// randTrustRootBinding wraps randServiceReference with optional SecretRef/ValidFor.
+// SecretRef is mutually exclusive with Ref (TrustRootBinding XValidation).
+func randTrustRootBinding(c randfill.Continue, urlFunc func(c randfill.Continue, withPort bool) string, targetName string) rhtasv1.TrustRootBinding {
+	b := rhtasv1.TrustRootBinding{
+		ServiceReference: randServiceReference(c, urlFunc),
+		TargetName:       targetName,
+	}
+	if b.Ref == nil {
 		b.SecretRef = &rhtasv1.SecretKeySelector{}
 		c.FillNoCustom(b.SecretRef)
 	}
+	if c.Bool() {
+		start := metav1.NewTime(time.Date(2025, time.January, 1+c.Intn(28), 0, 0, 0, 0, time.UTC))
+		b.ValidFor = &rhtasv1.ValidFor{Start: &start}
+		if c.Bool() {
+			end := metav1.NewTime(start.Add(24 * time.Hour))
+			b.ValidFor.End = &end
+		}
+	}
 	return b
+}
+
+// randTrustRootBindings returns a legacy-named binding plus, optionally, a second
+// custom-named binding. Convert serializes only [0] into v1alpha1; extras round-trip
+// via annotation and are restored by TargetName match / append.
+func randTrustRootBindings(c randfill.Continue, urlFunc func(c randfill.Continue, withPort bool) string, defaultTarget string) []rhtasv1.TrustRootBinding {
+	bindings := []rhtasv1.TrustRootBinding{randTrustRootBinding(c, urlFunc, defaultTarget)}
+	if c.Bool() {
+		bindings = append(bindings, randTrustRootBinding(c, urlFunc, "custom-"+defaultTarget))
+	}
+	return bindings
 }
 
 func trillianServiceFuzzerFuncs(_ runtimeserializer.CodecFactory) []interface{} {
@@ -249,14 +274,19 @@ func securesignFuzzerFuncs(_ runtimeserializer.CodecFactory) []interface{} {
 			s.Spec.Rekor.Trillian = randServiceReference(c, tfuzzer.GRPCURL)
 			s.Spec.Fulcio.Ctlog = randServiceReference(c, httpURLWithPath)
 
-			s.Spec.Tuf.Ctlog = []rhtasv1.TrustRootBinding{randTrustRootBinding(c, httpURLWithPath)}
-			s.Spec.Tuf.Rekor = []rhtasv1.TrustRootBinding{randTrustRootBinding(c, httpURLWithPath)}
-			s.Spec.Tuf.Fulcio = []rhtasv1.TrustRootBindingWithOIDC{{
-				TrustRootBinding: randTrustRootBinding(c, httpURLWithPath),
-				OIDCIssuers:      []string{tfuzzer.HTTPURL(c, c.Bool(), c.Bool())},
-			}}
+			s.Spec.Tuf.Ctlog = randTrustRootBindings(c, httpURLWithPath, rhtasv1.TufKeyCTFE)
+			s.Spec.Tuf.Rekor = randTrustRootBindings(c, httpURLWithPath, rhtasv1.TufKeyRekor)
+			fulcioBindings := randTrustRootBindings(c, httpURLWithPath, rhtasv1.TufKeyFulcio)
+			s.Spec.Tuf.Fulcio = make([]rhtasv1.TrustRootBindingWithOIDC, len(fulcioBindings))
+			for i, b := range fulcioBindings {
+				s.Spec.Tuf.Fulcio[i] = rhtasv1.TrustRootBindingWithOIDC{
+					TrustRootBinding: b,
+					OIDCIssuers:      []string{tfuzzer.HTTPURL(c, c.Bool(), c.Bool())},
+				}
+			}
 			if c.Bool() {
-				s.Spec.Tuf.Tsa = &[]rhtasv1.TrustRootBinding{randTrustRootBinding(c, httpURLWithPath)}
+				tsa := randTrustRootBindings(c, httpURLWithPath, rhtasv1.TufKeyTSA)
+				s.Spec.Tuf.Tsa = &tsa
 			} else {
 				s.Spec.Tuf.Tsa = nil
 			}
@@ -267,6 +297,15 @@ func securesignFuzzerFuncs(_ runtimeserializer.CodecFactory) []interface{} {
 			s.Spec.Ctlog.PrivateKeyPasswordRef = nil
 			// ServerConfigRef is deprecated in favor of spec.sharding; it has no roundtrip path.
 			s.Spec.Ctlog.ServerConfigRef = nil
+			// Generated TUF endpoints round-trip when paired with explicit trust material.
+			// TestLegacySecuresignTufBindings covers conversion to sibling refs.
+			for i := range s.Spec.Tuf.Keys {
+				key := &s.Spec.Tuf.Keys[i]
+				if key.SecretRef == nil {
+					key.SecretRef = &SecretKeySelector{}
+					c.FillNoCustom(key.SecretRef)
+				}
+			}
 		},
 	}
 }
@@ -358,14 +397,19 @@ func tufFuzzerFuncs(_ runtimeserializer.CodecFactory) []interface{} {
 		},
 		func(s *rhtasv1.Tuf, c randfill.Continue) {
 			c.FillNoCustom(s)
-			s.Spec.Ctlog = []rhtasv1.TrustRootBinding{randTrustRootBinding(c, httpURLWithPath)}
-			s.Spec.Rekor = []rhtasv1.TrustRootBinding{randTrustRootBinding(c, httpURLWithPath)}
-			s.Spec.Fulcio = []rhtasv1.TrustRootBindingWithOIDC{{
-				TrustRootBinding: randTrustRootBinding(c, httpURLWithPath),
-				OIDCIssuers:      []string{tfuzzer.HTTPURL(c, c.Bool(), c.Bool())},
-			}}
+			s.Spec.Ctlog = randTrustRootBindings(c, httpURLWithPath, rhtasv1.TufKeyCTFE)
+			s.Spec.Rekor = randTrustRootBindings(c, httpURLWithPath, rhtasv1.TufKeyRekor)
+			fulcioBindings := randTrustRootBindings(c, httpURLWithPath, rhtasv1.TufKeyFulcio)
+			s.Spec.Fulcio = make([]rhtasv1.TrustRootBindingWithOIDC, len(fulcioBindings))
+			for i, b := range fulcioBindings {
+				s.Spec.Fulcio[i] = rhtasv1.TrustRootBindingWithOIDC{
+					TrustRootBinding: b,
+					OIDCIssuers:      []string{tfuzzer.HTTPURL(c, c.Bool(), c.Bool())},
+				}
+			}
 			if c.Bool() {
-				s.Spec.Tsa = &[]rhtasv1.TrustRootBinding{randTrustRootBinding(c, httpURLWithPath)}
+				tsa := randTrustRootBindings(c, httpURLWithPath, rhtasv1.TufKeyTSA)
+				s.Spec.Tsa = &tsa
 			} else {
 				s.Spec.Tsa = nil
 			}
