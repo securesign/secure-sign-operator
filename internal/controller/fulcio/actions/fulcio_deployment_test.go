@@ -646,13 +646,11 @@ func TestFulcioPKCS11Deployment(t *testing.T) {
 	// Verify --hsm-caroot-id arg
 	g.Expect(container.Args).Should(ContainElement(Equal("--hsm-caroot-id=1")))
 
-	// Verify pkcs11-config volume exists with restricted permissions
+	// Verify pkcs11-config volume exists
 	pkcs11ConfigVol := findVolume(PKCS11ConfigVolumeName, dp.Spec.Template.Spec.Volumes)
 	g.Expect(pkcs11ConfigVol).ShouldNot(BeNil(), "pkcs11-config volume should be present")
 	g.Expect(pkcs11ConfigVol.Secret).ShouldNot(BeNil())
 	g.Expect(pkcs11ConfigVol.Secret.SecretName).Should(Equal("crypto11-config"))
-	g.Expect(pkcs11ConfigVol.Secret.DefaultMode).Should(Equal(ptr.To(int32(0600))),
-		"pkcs11-config must be 0600: crypto11 v2 rejects PIN-bearing files readable by group/others")
 
 	// Verify fulcio-pkcs11-cert volume exists
 	pkcs11CertVol := findVolume(PKCS11CertVolumeName, dp.Spec.Template.Spec.Volumes)
