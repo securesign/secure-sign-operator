@@ -40,9 +40,18 @@ func (k ComponentKey) String() string { return string(k) }
 // always, TSA only when instance.Spec.Tsa is non-nil (nil excludes TSA from the trust
 // root entirely).
 func ActiveKeys(instance *rhtasv1.Tuf) []ComponentKey {
-	keys := []ComponentKey{Rekor, CTFE, Fulcio}
-	if instance.Spec.Tsa != nil {
+	keys := make([]ComponentKey, 0, 4)
+	if len(instance.Spec.Tsa) > 0 {
 		keys = append(keys, TSA)
+	}
+	if len(instance.Spec.Fulcio) > 0 {
+		keys = append(keys, Fulcio)
+	}
+	if len(instance.Spec.Rekor) > 0 {
+		keys = append(keys, Rekor)
+	}
+	if len(instance.Spec.Ctlog) > 0 {
+		keys = append(keys, CTFE)
 	}
 	return keys
 }
@@ -59,10 +68,7 @@ func Binding(instance *rhtasv1.Tuf, key ComponentKey) rhtasv1.TrustRootBinding {
 	case Fulcio:
 		return FulcioBinding(instance).TrustRootBinding
 	case TSA:
-		if instance.Spec.Tsa == nil {
-			return rhtasv1.TrustRootBinding{}
-		}
-		return firstBinding(*instance.Spec.Tsa)
+		return firstBinding(instance.Spec.Tsa)
 	default:
 		return rhtasv1.TrustRootBinding{}
 	}

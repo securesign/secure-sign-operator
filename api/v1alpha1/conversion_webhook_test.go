@@ -164,7 +164,7 @@ var _ = Describe("Conversion webhook", func() {
 	})
 
 	Context("Tuf", func() {
-		It("should preserve trust root bindings across versions, and TSA inclusion via Keys presence", func() {
+		It("should expose only configured trust root bindings in v1alpha1", func() {
 			v1obj := &rhtasv1.Tuf{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "tuf-keys-test",
@@ -172,12 +172,15 @@ var _ = Describe("Conversion webhook", func() {
 				},
 				Spec: rhtasv1.TufSpec{
 					Port: 80,
-					Rekor: []rhtasv1.TrustRootBinding{{
-						SecretRef: &rhtasv1.SecretKeySelector{
-							LocalObjectReference: rhtasv1.LocalObjectReference{Name: "rekor-key"},
-							Key:                  "public",
+					Rekor: []rhtasv1.TrustRootBinding{
+						{
+							TargetName: rhtasv1.TufKeyRekor,
+							SecretRef: &rhtasv1.SecretKeySelector{
+								LocalObjectReference: rhtasv1.LocalObjectReference{Name: "rekor-key"},
+								Key:                  "public",
+							},
 						},
-					}},
+					},
 					// Tsa left nil: excluded from the trust root.
 				},
 			}
@@ -187,18 +190,13 @@ var _ = Describe("Conversion webhook", func() {
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "tuf-keys-test", Namespace: testNs}, v1alpha1obj)).To(Succeed())
 			Expect(v1alpha1obj.Spec.Port).To(Equal(int32(80)))
 
-			byName := map[string]TufKey{}
-			for _, k := range v1alpha1obj.Spec.Keys {
-				byName[k.Name] = k
-			}
-			Expect(byName).To(HaveKey("rekor.pub"))
-			Expect(byName["rekor.pub"].SecretRef).To(Equal(&SecretKeySelector{
-				LocalObjectReference: LocalObjectReference{Name: "rekor-key"},
-				Key:                  "public",
-			}))
-			Expect(byName).To(HaveKey("ctfe.pub"))
-			Expect(byName).To(HaveKey("fulcio_v1.crt.pem"))
-			Expect(byName).ToNot(HaveKey("tsa.certchain.pem"))
+			Expect(v1alpha1obj.Spec.Keys).To(Equal([]TufKey{{
+				Name: rhtasv1.TufKeyRekor,
+				SecretRef: &SecretKeySelector{
+					LocalObjectReference: LocalObjectReference{Name: "rekor-key"},
+					Key:                  "public",
+				},
+			}}))
 		})
 	})
 
