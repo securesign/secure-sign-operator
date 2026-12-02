@@ -467,7 +467,7 @@ func (i deployAction) ensurePKCS11Deployment(instance *rhtasv1.Fulcio) func(*v1.
 		pkcs11ConfigVol.VolumeSource = core.VolumeSource{
 			Secret: &core.SecretVolumeSource{
 				SecretName:  configRef.Name,
-				DefaultMode: ptr.To(int32(0600)),
+				DefaultMode: ptr.To(int32(0644)),
 				Items: []core.KeyToPath{
 					{Key: configRef.Key, Path: configRef.Key},
 				},
