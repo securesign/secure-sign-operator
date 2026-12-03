@@ -23,6 +23,10 @@ spec:
       jsonPath: .status.url
       name: URL
       type: string
+    - description: TrustRoot synchronization status
+      jsonPath: .status.conditions[?(@.type=="trustroot-synchronized")].reason
+      name: Trustroot Synchronized
+      type: string
     name: v1
     schema:
       openAPIV3Schema:

@@ -74,38 +74,34 @@ var _ = Describe("Securesign key autodiscovery test", Ordered, func() {
 		It("Verify TUF keys", func(ctx SpecContext) {
 			t := tuf.Get(ctx, cli, namespace.Name, s.Name)
 			Expect(t).ToNot(BeNil())
-			Expect(t.Status.Keys).To(HaveEach(WithTransform(func(k rhtasv1.TufKeyStatus) string { return k.SecretRef.Name }, Not(BeEmpty()))))
-			var (
-				expected, actual []byte
-				err              error
-			)
-			for _, k := range t.Status.Keys {
-				actual, err = kubernetes.GetSecretData(ctx, cli, namespace.Name, k.SecretRef)
-				Expect(err).To(Not(HaveOccurred()))
+			Expect(t.Status.TrustRoot).ToNot(BeNil())
+			published := t.Status.TrustRoot.Published
+			Expect(published).ToNot(BeNil())
+			Expect(published.Fulcio).To(HaveLen(1))
+			Expect(published.Rekor).To(HaveLen(1))
+			Expect(published.Ctlog).To(HaveLen(1))
+			Expect(published.Tsa).To(HaveLen(1))
 
-				switch k.Name {
-				case "fulcio_v1.crt.pem":
-					expected, err = kubernetes.GetSecretData(ctx, cli, namespace.Name, s.Spec.Fulcio.Signer.CertificateChain.CertificateChainRef)
-					Expect(err).To(Not(HaveOccurred()))
-				case "rekor.pub":
-					expectedKeyRef := s.Spec.Rekor.Signer.KeyRef.DeepCopy()
-					expectedKeyRef.Key = "public"
-					expected, err = kubernetes.GetSecretData(ctx, cli, namespace.Name, expectedKeyRef)
-					Expect(err).To(Not(HaveOccurred()))
-				case "ctfe.pub":
-					// Signer is now in Logs[0] for active log
-					expectedKeyRef := s.Spec.Ctlog.Logs[0].Signer.File.PrivateKeyRef.DeepCopy()
-					expectedKeyRef.Key = "public"
-					expected, err = kubernetes.GetSecretData(ctx, cli, namespace.Name, expectedKeyRef)
-					Expect(err).To(Not(HaveOccurred()))
-				case "tsa.certchain.pem":
-					expectedKeyRef := s.Spec.TimestampAuthority.Signer.CertificateChain.CertificateChainRef.DeepCopy()
-					expectedKeyRef.Key = "certificateChain"
-					expected, err = kubernetes.GetSecretData(ctx, cli, namespace.Name, expectedKeyRef)
-					Expect(err).To(Not(HaveOccurred()))
-				}
-				Expect(bytes.TrimSpace(actual)).To(Equal(bytes.TrimSpace(expected)))
+			verify := func(binding rhtasv1.TrustRootBinding, expectedRef *rhtasv1.SecretKeySelector) {
+				Expect(binding.TargetName).ToNot(BeEmpty())
+				Expect(binding.SecretRef).ToNot(BeNil(), "published target %s", binding.TargetName)
+				actual, err := kubernetes.GetSecretData(ctx, cli, namespace.Name, binding.SecretRef)
+				Expect(err).ToNot(HaveOccurred())
+				expected, err := kubernetes.GetSecretData(ctx, cli, namespace.Name, expectedRef)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(bytes.TrimSpace(actual)).To(Equal(bytes.TrimSpace(expected)), "published target %s", binding.TargetName)
 			}
+
+			verify(published.Fulcio[0].TrustRootBinding, s.Spec.Fulcio.Signer.CertificateChain.CertificateChainRef)
+			rekorRef := s.Spec.Rekor.Signer.KeyRef.DeepCopy()
+			rekorRef.Key = "public"
+			verify(published.Rekor[0], rekorRef)
+			ctlogRef := s.Spec.Ctlog.Logs[0].Signer.File.PrivateKeyRef.DeepCopy()
+			ctlogRef.Key = "public"
+			verify(published.Ctlog[0], ctlogRef)
+			tsaRef := s.Spec.TimestampAuthority.Signer.CertificateChain.CertificateChainRef.DeepCopy()
+			tsaRef.Key = "certificateChain"
+			verify(published.Tsa[0], tsaRef)
 		})
 
 		It("Use cosign cli", func(ctx SpecContext) {

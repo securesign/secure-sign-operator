@@ -1,218 +1,155 @@
-// Package trustroot resolves a TUF trust root component's service address and
-// trust material through one three-tier flow: explicit secretRef/URL, in-cluster
-// ref, or autodiscovery-by-listing. Address and material resolve independently,
-// sharing a single cluster fetch of the sibling component instance when both
-// need it.
+// Package trustroot resolves configured component bindings for TUF publication.
 package trustroot
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"reflect"
 
 	rhtasv1 "github.com/securesign/operator/api/v1"
 	"github.com/securesign/operator/internal/action/trustmaterial"
 	"github.com/securesign/operator/internal/apis"
 	"github.com/securesign/operator/internal/constants"
 	ctlogutils "github.com/securesign/operator/internal/controller/ctlog/utils"
+	tufconstants "github.com/securesign/operator/internal/controller/tuf/constants"
 	"github.com/securesign/operator/internal/serviceresolver"
 	k8sutils "github.com/securesign/operator/internal/utils/kubernetes"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
-
-// ComponentKey identifies a trust root component. Values match the well-known
-// TUF target filenames (rhtasv1.TufKeyRekor etc.) so they double as
-// TufStatus.Keys entries and condition-type names, with no separate lookup table.
-type ComponentKey string
-
-const (
-	Rekor  ComponentKey = ComponentKey(rhtasv1.TufKeyRekor)
-	CTFE   ComponentKey = ComponentKey(rhtasv1.TufKeyCTFE)
-	Fulcio ComponentKey = ComponentKey(rhtasv1.TufKeyFulcio)
-	TSA    ComponentKey = ComponentKey(rhtasv1.TufKeyTSA)
-)
-
-func (k ComponentKey) String() string { return string(k) }
-
-// ActiveKeys lists the components included in instance's trust root: Rekor/CTlog/Fulcio
-// always, TSA only when instance.Spec.Tsa is non-nil (nil excludes TSA from the trust
-// root entirely).
-func ActiveKeys(instance *rhtasv1.Tuf) []ComponentKey {
-	keys := make([]ComponentKey, 0, 4)
-	if len(instance.Spec.Tsa) > 0 {
-		keys = append(keys, TSA)
-	}
-	if len(instance.Spec.Fulcio) > 0 {
-		keys = append(keys, Fulcio)
-	}
-	if len(instance.Spec.Rekor) > 0 {
-		keys = append(keys, Rekor)
-	}
-	if len(instance.Spec.Ctlog) > 0 {
-		keys = append(keys, CTFE)
-	}
-	return keys
-}
-
-// Binding returns the configured binding for key in instance.Spec, or a zero-value
-// binding (which triggers autodiscovery) when the list is empty or key is Fulcio
-// with no configured entry. Use FulcioBinding instead for Fulcio's OIDC issuers.
-func Binding(instance *rhtasv1.Tuf, key ComponentKey) rhtasv1.TrustRootBinding {
-	switch key {
-	case Rekor:
-		return firstBinding(instance.Spec.Rekor)
-	case CTFE:
-		return firstBinding(instance.Spec.Ctlog)
-	case Fulcio:
-		return FulcioBinding(instance).TrustRootBinding
-	case TSA:
-		return firstBinding(instance.Spec.Tsa)
-	default:
-		return rhtasv1.TrustRootBinding{}
-	}
-}
-
-// FulcioBinding returns instance's configured Fulcio binding, or a zero-value
-// binding (autodiscovery, no static OIDC issuers) when unconfigured.
-func FulcioBinding(instance *rhtasv1.Tuf) rhtasv1.TrustRootBindingWithOIDC {
-	if len(instance.Spec.Fulcio) == 0 {
-		return rhtasv1.TrustRootBindingWithOIDC{}
-	}
-	return instance.Spec.Fulcio[0]
-}
-
-// firstBinding returns bindings[0], or a zero-value binding when empty which falls
-// through to autodiscovery.
-func firstBinding(bindings []rhtasv1.TrustRootBinding) rhtasv1.TrustRootBinding {
-	if len(bindings) == 0 {
-		return rhtasv1.TrustRootBinding{}
-	}
-	return bindings[0]
-}
 
 var (
-	ErrUnknownComponent  = errors.New("unknown trust root component")
-	ErrResolveAddress    = errors.New("failed to resolve component address")
-	ErrResolveMaterial   = errors.New("failed to resolve trust material")
-	ErrComponentNotReady = errors.New("component instance not ready")
+	ErrResolveBinding = errors.New("failed to resolve component binding")
 )
 
-// Resolved is a component's resolved service address and trust material.
-type Resolved struct {
-	Address     string
-	Material    []byte
-	OIDCIssuers []string
+var componentSuppliers = map[ComponentKey]func() apis.AddressableConditionAware{
+	Rekor:  func() apis.AddressableConditionAware { return &rhtasv1.Rekor{} },
+	CTFE:   func() apis.AddressableConditionAware { return &rhtasv1.CTlog{} },
+	Fulcio: func() apis.AddressableConditionAware { return &rhtasv1.Fulcio{} },
+	TSA:    func() apis.AddressableConditionAware { return &rhtasv1.TimestampAuthority{} },
 }
 
-type descriptor struct {
-	newInstance        func() apis.AddressableConditionAware
-	materialFromStatus func(apis.AddressableConditionAware) string
-}
-
-var descriptors = map[ComponentKey]descriptor{
-	Rekor: {
-		newInstance:        func() apis.AddressableConditionAware { return &rhtasv1.Rekor{} },
-		materialFromStatus: func(obj apis.AddressableConditionAware) string { return obj.(*rhtasv1.Rekor).Status.PublicKey },
+var materialFromStatus = map[reflect.Type]func(apis.AddressableConditionAware) string{
+	reflect.TypeOf(&rhtasv1.Rekor{}): func(obj apis.AddressableConditionAware) string { return obj.(*rhtasv1.Rekor).Status.PublicKey },
+	reflect.TypeOf(&rhtasv1.CTlog{}): func(obj apis.AddressableConditionAware) string {
+		ctlog := obj.(*rhtasv1.CTlog)
+		activeLog := ctlogutils.ActiveLogStatus(ctlog.Status.Logs)
+		if activeLog != nil {
+			return activeLog.PublicKey
+		}
+		return ""
 	},
-	CTFE: {
-		newInstance: func() apis.AddressableConditionAware { return &rhtasv1.CTlog{} },
-		materialFromStatus: func(obj apis.AddressableConditionAware) string {
-			ctlog := obj.(*rhtasv1.CTlog)
-			activeLog := ctlogutils.ActiveLogStatus(ctlog.Status.Logs)
-			if activeLog != nil {
-				return activeLog.PublicKey
-			}
-			return ""
-		},
-	},
-	Fulcio: {
-		newInstance:        func() apis.AddressableConditionAware { return &rhtasv1.Fulcio{} },
-		materialFromStatus: func(obj apis.AddressableConditionAware) string { return obj.(*rhtasv1.Fulcio).Status.CertificateChain },
-	},
-	TSA: {
-		newInstance: func() apis.AddressableConditionAware { return &rhtasv1.TimestampAuthority{} },
-		materialFromStatus: func(obj apis.AddressableConditionAware) string {
-			return obj.(*rhtasv1.TimestampAuthority).Status.CertificateChain
-		},
+	reflect.TypeOf(&rhtasv1.Fulcio{}): func(obj apis.AddressableConditionAware) string { return obj.(*rhtasv1.Fulcio).Status.CertificateChain },
+	reflect.TypeOf(&rhtasv1.TimestampAuthority{}): func(obj apis.AddressableConditionAware) string {
+		return obj.(*rhtasv1.TimestampAuthority).Status.CertificateChain
 	},
 }
 
-// Resolve resolves key's address and trust material from binding.
-func Resolve(ctx context.Context, cli client.Client, namespace string, key ComponentKey, binding rhtasv1.TrustRootBinding) (Resolved, error) {
-	desc, ok := descriptors[key]
+// ResolveBinding resolves the address and trust material for a component binding.
+func ResolveBinding(ctx context.Context, cli client.Client, namespace string, component ComponentKey, b TrustRootBinder) (ResolvedBinding, error) {
+	if err := validateExplicitBinding(b); err != nil {
+		return ResolvedBinding{}, err
+	}
+	componentInstanceSupplier, ok := componentSuppliers[component]
 	if !ok {
-		return Resolved{}, reconcile.TerminalError(fmt.Errorf("%w: %s", ErrUnknownComponent, key))
+		return ResolvedBinding{}, fmt.Errorf("no component supplier found for %q", component)
 	}
-	return resolveComponent(ctx, cli, namespace, desc, binding, desc.newInstance())
-}
+	componentInstance := componentInstanceSupplier()
 
-// ResolveFulcio resolves Fulcio's address, trust material, and accepted OIDC
-// issuers from binding. binding.OIDCIssuers wins if set; otherwise issuers are
-// read from the resolved (ref or autodiscovered) Fulcio instance's own config.
-func ResolveFulcio(ctx context.Context, cli client.Client, namespace string, binding rhtasv1.TrustRootBindingWithOIDC) (Resolved, error) {
-	fulcio := &rhtasv1.Fulcio{}
-	resolved, err := resolveComponent(ctx, cli, namespace, descriptors[Fulcio], binding.TrustRootBinding, fulcio)
+	address, err := serviceresolver.ResolveExternalServiceUrl(ctx, cli, b.GetServiceRef(), namespace, componentInstance)
 	if err != nil {
-		return Resolved{}, err
+		return ResolvedBinding{}, fmt.Errorf("%w: %w", ErrResolveBinding, err)
 	}
 
-	if len(binding.OIDCIssuers) > 0 {
-		resolved.OIDCIssuers = binding.OIDCIssuers
-		return resolved, nil
+	material, err := resolveMaterial(ctx, cli, namespace, b, componentInstance)
+	if err != nil {
+		return ResolvedBinding{}, err
 	}
 
-	if err := ensureFetched(ctx, cli, namespace, binding.ServiceReference, fulcio); err != nil {
-		return Resolved{}, fmt.Errorf("%w: %w", ErrResolveAddress, err)
+	resolved := ResolvedBinding{
+		BaseURL:       address,
+		TrustMaterial: string(material),
 	}
-	for _, oidc := range fulcio.Spec.Config.OIDCIssuers {
-		switch {
-		case oidc.IssuerURL != "":
-			resolved.OIDCIssuers = append(resolved.OIDCIssuers, oidc.IssuerURL)
-		case oidc.Issuer != "":
-			resolved.OIDCIssuers = append(resolved.OIDCIssuers, oidc.Issuer)
+	if validFor := b.GetValidFor(); validFor != nil {
+		resolved.ValidFor = ResolvedValidity{
+			Start: validFor.Start.DeepCopy(),
+			End:   validFor.End.DeepCopy(),
 		}
 	}
+
+	if component == Fulcio {
+		issuers, err := ResolveOIDCIssuers(ctx, cli, namespace, b, componentInstance)
+		if err != nil {
+			return ResolvedBinding{}, err
+		}
+		resolved.OIDCIssuers = issuers
+	}
+
 	return resolved, nil
 }
 
-func resolveComponent(ctx context.Context, cli client.Client, namespace string, desc descriptor, binding rhtasv1.TrustRootBinding, componentInstance apis.AddressableConditionAware) (Resolved, error) {
-	address, err := serviceresolver.ResolveExternalServiceUrl(ctx, cli, binding.ServiceReference, namespace, componentInstance)
-	if err != nil {
-		return Resolved{}, fmt.Errorf("%w: %w", ErrResolveAddress, err)
+// ResolveOIDCIssuers returns explicit issuers from the binding when set, otherwise
+// loads them from the referenced Fulcio CR.
+func ResolveOIDCIssuers(
+	ctx context.Context,
+	cli client.Client,
+	namespace string,
+	b TrustRootBinder,
+	componentInstance apis.AddressableConditionAware,
+) ([]string, error) {
+	if src, ok := b.(oidcIssuerBinder); ok {
+		if issuers := src.GetOIDCIssuers(); len(issuers) > 0 {
+			return append([]string(nil), issuers...), nil
+		}
 	}
 
-	material, err := resolveMaterial(ctx, cli, namespace, desc, binding, componentInstance)
-	if err != nil {
-		return Resolved{}, err
+	fulcio, ok := componentInstance.(*rhtasv1.Fulcio)
+	if !ok {
+		return nil, nil
+	}
+	if err := ensureFetched(ctx, cli, namespace, b.GetServiceRef(), fulcio); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrResolveBinding, err)
 	}
 
-	return Resolved{Address: address, Material: material}, nil
+	out := make([]string, 0, len(fulcio.Spec.Config.OIDCIssuers))
+	for _, oidc := range fulcio.Spec.Config.OIDCIssuers {
+		if issuer := cmp.Or(oidc.IssuerURL, oidc.Issuer); issuer != "" {
+			out = append(out, issuer)
+		}
+	}
+	return out, nil
 }
 
-func resolveMaterial(ctx context.Context, cli client.Client, namespace string, desc descriptor, binding rhtasv1.TrustRootBinding, componentInstance apis.AddressableConditionAware) ([]byte, error) {
-	if binding.SecretRef != nil {
-		data, err := k8sutils.GetSecretData(ctx, cli, namespace, binding.SecretRef)
+func resolveMaterial(ctx context.Context, cli client.Client, namespace string, b TrustRootBinder, componentInstance apis.AddressableConditionAware) ([]byte, error) {
+	if b.GetSecretRef() != nil {
+		data, err := k8sutils.GetSecretData(ctx, cli, namespace, b.GetSecretRef())
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrResolveMaterial, err)
+			return nil, fmt.Errorf("fail to load secret %s: %w", b.GetSecretRef().Name, err)
 		}
 		if err := trustmaterial.ValidatePEM(data); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrResolveMaterial, err)
+			return nil, fmt.Errorf("trust material is not valid PEM: %w", err)
 		}
 		return data, nil
 	}
 
-	if err := ensureFetched(ctx, cli, namespace, binding.ServiceReference, componentInstance); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrResolveMaterial, err)
+	if err := ensureFetched(ctx, cli, namespace, b.GetServiceRef(), componentInstance); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrResolveBinding, err)
 	}
 	if !meta.IsStatusConditionTrue(componentInstance.GetConditions(), constants.ReadyCondition) {
-		return nil, fmt.Errorf("%w: %T %s", ErrComponentNotReady, componentInstance, componentInstance.GetName())
+		return nil, fmt.Errorf("%w: %T %s not ready", ErrResolveBinding, componentInstance, componentInstance.GetName())
 	}
 
-	material := []byte(desc.materialFromStatus(componentInstance))
+	materialFromStatus, ok := materialFromStatus[reflect.TypeOf(componentInstance)]
+	if !ok {
+		return nil, fmt.Errorf("can't resolve trust material from status for %T", componentInstance)
+	}
+
+	material := []byte(materialFromStatus(componentInstance))
 	if err := trustmaterial.ValidatePEM(material); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrResolveMaterial, err)
+		return nil, fmt.Errorf("trust material is not valid PEM: %w", err)
 	}
 	return material, nil
 }
@@ -224,4 +161,78 @@ func ensureFetched(ctx context.Context, cli client.Client, namespace string, ref
 		return nil
 	}
 	return serviceresolver.PopulateInstance(ctx, cli, ref, namespace, instance)
+}
+
+// Resolve resolves all configured component bindings without discovering
+// component resources by listing them.
+func Resolve(ctx context.Context, cli client.Client, namespace string, source rhtasv1.Components) (ResolvedTrustRootDocument, error) {
+	var components ResolvedComponents
+	var err error
+	if components.Rekor, err = resolveBindings(ctx, cli, namespace, Rekor, source.Rekor); err != nil {
+		return ResolvedTrustRootDocument{}, err
+	}
+	if components.Ctlog, err = resolveBindings(ctx, cli, namespace, CTFE, source.Ctlog); err != nil {
+		return ResolvedTrustRootDocument{}, err
+	}
+	if components.Fulcio, err = resolveBindings(ctx, cli, namespace, Fulcio, source.Fulcio); err != nil {
+		return ResolvedTrustRootDocument{}, err
+	}
+	if components.Tsa, err = resolveBindings(ctx, cli, namespace, TSA, source.Tsa); err != nil {
+		return ResolvedTrustRootDocument{}, err
+	}
+	return ResolvedTrustRootDocument{ApiVersion: tufconstants.TufCliApiVersion, Components: components}, nil
+}
+
+func resolveBindings[T TrustRootBinder](ctx context.Context, cli client.Client, namespace string, component ComponentKey, bindings []T) (map[string]ResolvedBinding, error) {
+	resolved := make(map[string]ResolvedBinding, len(bindings))
+	for i, binding := range bindings {
+		if _, exists := resolved[binding.GetName()]; exists {
+			return nil, fmt.Errorf("duplicate TUF target %q for %s", binding.GetName(), component)
+		}
+
+		entry, err := ResolveBinding(ctx, cli, namespace, component, binding)
+		if err != nil {
+			return nil, fmt.Errorf("resolve %s binding %d: %w", component, i, err)
+		}
+		resolved[binding.GetName()] = entry
+	}
+	return resolved, nil
+}
+
+func validateExplicitBinding(b TrustRootBinder) error {
+	if hasServiceRef(b.GetServiceRef().Ref) {
+		return nil
+	}
+	address, err := url.Parse(b.GetServiceRef().URL)
+	if err != nil {
+		return fmt.Errorf("Invalid URL: %w", err)
+	}
+	if address.Hostname() == "" {
+		return fmt.Errorf("binding requires ref or a URL with a hostname")
+	}
+	if b.GetSecretRef() == nil {
+		return fmt.Errorf("binding requires ref or secretRef")
+	}
+	return nil
+}
+
+func hasServiceRef(ref *rhtasv1.ServiceReferenceRef) bool {
+	return ref != nil && ref.Name != ""
+}
+
+func MaterializeBinding(b *rhtasv1.TrustRootBinding, ref *rhtasv1.SecretKeySelector, resolved ResolvedBinding) {
+	b.SecretRef = ref
+	b.Ref = nil
+	b.URL = resolved.BaseURL
+	if resolved.ValidFor.Start != nil || resolved.ValidFor.End != nil {
+		b.ValidFor = &rhtasv1.ValidFor{
+			Start: resolved.ValidFor.Start.DeepCopy(),
+			End:   resolved.ValidFor.End.DeepCopy(),
+		}
+	}
+}
+
+func MaterializeBindingWithOidcIssuers(b *rhtasv1.TrustRootBindingWithOIDC, ref *rhtasv1.SecretKeySelector, resolved ResolvedBinding) {
+	MaterializeBinding(&b.TrustRootBinding, ref, resolved)
+	b.OIDCIssuers = resolved.OIDCIssuers
 }

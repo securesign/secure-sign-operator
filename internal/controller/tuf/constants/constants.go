@@ -16,4 +16,13 @@ const (
 	RepositoryVersionAnnotation = "rhtas.redhat.com/tuf-version"
 	TufVersionV1                = "v1"
 	OperatorName                = "rhtas.redhat.com"
+	TufCliApiVersion            = "rhtas.tufcli/" + TufVersionV1
+)
+
+const MaxTrustRootSyncRetries = 5
+
+const (
+	TrustRootSynced = "trustroot-synchronized"
+	SyncInProgress  = "SyncInProgress"
+	Synchronized    = "Synchronized"
 )

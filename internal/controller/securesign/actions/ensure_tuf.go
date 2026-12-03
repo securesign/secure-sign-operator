@@ -107,6 +107,14 @@ func (i tufAction) CopyStatus(ctx context.Context, object *rhtasv1.Tuf, instance
 		})
 	case instance.Status.TufStatus.URL != object.Status.URL:
 		instance.Status.TufStatus.URL = object.Status.URL
+	case meta.IsStatusConditionTrue(instance.Status.Conditions, TufCondition) && meta.IsStatusConditionPresentAndEqual(object.Status.Conditions, tufConstants.TrustRootSynced, v1.ConditionFalse):
+		synchronized := meta.FindStatusCondition(object.Status.Conditions, tufConstants.TrustRootSynced)
+		meta.SetStatusCondition(&instance.Status.Conditions, v1.Condition{
+			Type:    TufCondition,
+			Status:  v1.ConditionFalse,
+			Reason:  synchronized.Reason,
+			Message: synchronized.Message,
+		})
 	default:
 		return i.Continue()
 	}
