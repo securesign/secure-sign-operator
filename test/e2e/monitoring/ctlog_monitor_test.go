@@ -70,7 +70,7 @@ var _ = Describe("Ctlog Monitor", Ordered, func() {
 
 	Describe("Monitor Pod Deployment", func() {
 		It("should have a running ctlog-monitor pod", func(ctx SpecContext) {
-			By("Waiting for monitor pod to be running")
+			By("Waiting for monitor pod to be ready")
 			Eventually(func(g Gomega) {
 				podList := &v1.PodList{}
 				err := cli.List(ctx, podList,
@@ -83,10 +83,9 @@ var _ = Describe("Ctlog Monitor", Ordered, func() {
 
 				ctlogMonitorPod = podList.Items[0]
 				g.Expect(ctlogMonitorPod.Status.Phase).To(Equal(v1.PodRunning))
+				g.Expect(ctlogMonitorPod.Status.ContainerStatuses).To(HaveLen(1))
+				g.Expect(ctlogMonitorPod.Status.ContainerStatuses[0].Ready).To(BeTrue())
 			}).Should(Succeed())
-
-			Expect(ctlogMonitorPod.Status.ContainerStatuses).To(HaveLen(1))
-			Expect(ctlogMonitorPod.Status.ContainerStatuses[0].Ready).To(BeTrue())
 		})
 
 		It("should create and run the ctlog-monitor StatefulSet", func(ctx SpecContext) {

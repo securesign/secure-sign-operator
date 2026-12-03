@@ -188,6 +188,7 @@ type TufStatus struct {
 // +kubebuilder:storageversion
 // +kubebuilder:printcolumn:name="Status",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`,description="The component status"
 // +kubebuilder:printcolumn:name="URL",type=string,JSONPath=`.status.url`,description="The component url"
+// +kubebuilder:printcolumn:name="Trustroot Synchronized",type=string,JSONPath=`.status.conditions[?(@.type=="trustroot-synchronized")].reason`,description="TrustRoot synchronization status"
 
 // Tuf is the Schema for the tufs API
 // +kubebuilder:validation:XValidation:rule="!has(self.spec.replicas) || !(self.spec.replicas > 1) || (has(self.spec.pvc.accessModes) && 'ReadWriteMany' in self.spec.pvc.accessModes)",message="For deployments with more than 1 replica, pvc.accessModes must include 'ReadWriteMany'."
