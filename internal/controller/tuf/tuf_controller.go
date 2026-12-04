@@ -28,12 +28,13 @@ import (
 	"github.com/securesign/operator/internal/controller"
 	"github.com/securesign/operator/internal/controller/predicate"
 	"github.com/securesign/operator/internal/controller/tuf/actions"
+	"github.com/securesign/operator/internal/controller/tuf/actions/trustrootsync"
 	"github.com/securesign/operator/internal/controller/tuf/constants"
 	_ "github.com/securesign/operator/internal/controller/tuf/serviceresolver"
-	"github.com/securesign/operator/internal/controller/tuf/trustroot"
 	fipsutil "github.com/securesign/operator/internal/utils/fips"
 	"github.com/securesign/operator/internal/utils/kubernetes"
 	v1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	v12 "k8s.io/api/core/v1"
 	v13 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -100,19 +101,12 @@ func (r *tufReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 
 	target := instance.DeepCopy()
 	conditionSupplier := func(tuf *rhtasv1.Tuf) []string {
-		activeKeys := trustroot.ActiveKeys(tuf)
-		conditions := make([]string, 0, len(activeKeys)+1)
-		for _, k := range activeKeys {
-			conditions = append(conditions, k.String())
-		}
-		conditions = append(conditions, constants.RepositoryCondition)
-		return fipsutil.AppendFIPSCondition(conditions)
+		return fipsutil.AppendFIPSCondition([]string{constants.TrustRootSynced})
 	}
 	acs := []action.Action[*rhtasv1.Tuf]{
 		transitions.NewToPendingPhaseAction[*rhtasv1.Tuf](),
 		transitions.NewEnsureConditionsAction[*rhtasv1.Tuf](conditionSupplier),
 
-		actions.NewResolveKeysAction(),
 		actions.NewFIPSValidationAction(),
 		tlsadherence.NewAction[*rhtasv1.Tuf]("tuf", tlsadherence.CanHonourClusterTLSProfile[*rhtasv1.Tuf]),
 		transitions.NewToCreatePhaseAction[*rhtasv1.Tuf](),
@@ -120,6 +114,7 @@ func (r *tufReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		actions.NewRBACAction(),
 		actions.NewCreatePvcAction(),
 		actions.NewInitJobAction(),
+		trustrootsync.NewBaselineAction(),
 		actions.NewDeployAction(),
 		actions.NewServiceAction(),
 		actions.NewIngressAction(),
@@ -133,6 +128,10 @@ func (r *tufReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		actions.NewMigrationJobAction(),
 
 		transitions.NewToReadyPhaseAction[*rhtasv1.Tuf](),
+
+		// sync action run on Ready phase because it does not cause any downtime and is reported by separate condition
+		trustrootsync.NewProcessSyncResultsAction(),
+		trustrootsync.NewDetectSyncDriftAction(),
 	}
 
 	for _, a := range acs {
@@ -169,5 +168,6 @@ func (r *tufReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&v1.Deployment{}).
 		Owns(&v12.Service{}).
 		Owns(&v13.Ingress{}).
+		Owns(&batchv1.Job{}).
 		Complete(r)
 }

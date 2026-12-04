@@ -3,10 +3,15 @@
 package install
 
 import (
+	"bytes"
+
+	"github.com/securesign/operator/internal/controller/tuf/trustroot"
+	"github.com/securesign/operator/internal/utils/kubernetes"
 	"github.com/securesign/operator/test/e2e/support/postgresql"
 	"github.com/securesign/operator/test/e2e/support/steps"
 	"github.com/securesign/operator/test/e2e/support/tas/securesign"
 	"github.com/securesign/operator/test/e2e/support/tas/tsa"
+	"github.com/securesign/operator/test/e2e/support/tas/tuf"
 
 	"github.com/securesign/operator/test/e2e/support/tas"
 	"github.com/securesign/operator/test/e2e/support/tas/ctlog"
@@ -47,50 +52,6 @@ var _ = Describe("Securesign install with provided certs", Ordered, func() {
 		s = securesign.Create(namespace.Name, "test",
 			securesign.ChooseDefaults(fipsEnabled, namespace.Name),
 			securesign.WithProvidedCerts(),
-			func(v *rhtasv1.Securesign) {
-				v.Spec.Tuf.Fulcio = []rhtasv1.TrustRootBindingWithOIDC{
-					{
-						TrustRootBinding: rhtasv1.TrustRootBinding{
-							SecretRef: &rhtasv1.SecretKeySelector{
-								LocalObjectReference: rhtasv1.LocalObjectReference{
-									Name: "my-fulcio-secret",
-								},
-								Key: "cert",
-							},
-						},
-					},
-				}
-				v.Spec.Tuf.Rekor = []rhtasv1.TrustRootBinding{
-					{
-						SecretRef: &rhtasv1.SecretKeySelector{
-							LocalObjectReference: rhtasv1.LocalObjectReference{
-								Name: "my-rekor-secret",
-							},
-							Key: "public",
-						},
-					},
-				}
-				v.Spec.Tuf.Ctlog = []rhtasv1.TrustRootBinding{
-					{
-						SecretRef: &rhtasv1.SecretKeySelector{
-							LocalObjectReference: rhtasv1.LocalObjectReference{
-								Name: "my-ctlog-secret",
-							},
-							Key: "public",
-						},
-					},
-				}
-				v.Spec.Tuf.Tsa = []rhtasv1.TrustRootBinding{
-					{
-						SecretRef: &rhtasv1.SecretKeySelector{
-							LocalObjectReference: rhtasv1.LocalObjectReference{
-								Name: "test-tsa-secret",
-							},
-							Key: "certificateChain",
-						},
-					},
-				}
-			},
 		)
 	})
 
@@ -165,9 +126,47 @@ var _ = Describe("Securesign install with provided certs", Ordered, func() {
 			tas.VerifyAllComponents(ctx, cli, s, !fipsEnabled, true)
 		})
 
+		It("Tuf is running with provided trustmaterial", func(ctx SpecContext) {
+			s = securesign.Get(ctx, cli, namespace.Name, s.Name)
+			t := tuf.Get(ctx, cli, namespace.Name, s.Name)
+			Expect(t).NotTo(BeNil())
+
+			for secret, published := range map[*rhtasv1.SecretKeySelector][]trustroot.TrustRootBinder{
+				{
+					LocalObjectReference: rhtasv1.LocalObjectReference{
+						Name: "my-rekor-secret",
+					},
+					Key: "public",
+				}: asTrustRootBinding(t.Status.TrustRoot.Published.Rekor),
+				s.Spec.Fulcio.Signer.CertificateChain.CertificateChainRef: asTrustRootBinding(t.Status.TrustRoot.Published.Fulcio),
+				{
+					LocalObjectReference: rhtasv1.LocalObjectReference{
+						Name: "my-ctlog-secret",
+					},
+					Key: "public",
+				}: asTrustRootBinding(t.Status.TrustRoot.Published.Ctlog),
+				s.Spec.TimestampAuthority.Signer.CertificateChain.CertificateChainRef: asTrustRootBinding(t.Status.TrustRoot.Published.Tsa),
+			} {
+				Expect(published).To(HaveLen(1))
+				published, err := kubernetes.GetSecretData(ctx, cli, namespace.Name, published[0].GetSecretRef())
+				Expect(err).NotTo(HaveOccurred())
+				expected, err := kubernetes.GetSecretData(ctx, cli, namespace.Name, secret)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(bytes.TrimSpace(published)).To(Equal(bytes.TrimSpace(expected)))
+			}
+		})
+
 		It("Use cosign cli", func(ctx SpecContext) {
 			s = securesign.Get(ctx, cli, namespace.Name, s.Name)
 			tas.VerifyByCosign(ctx, targetImageName, s.Status.TufStatus.URL, s.Status.FulcioStatus.URL, s.Status.RekorStatus.URL, s.Status.TSAStatus.URL)
 		})
 	})
 })
+
+func asTrustRootBinding[T trustroot.TrustRootBinder](binder []T) []trustroot.TrustRootBinder {
+	o := make([]trustroot.TrustRootBinder, len(binder))
+	for i, b := range binder {
+		o[i] = b
+	}
+	return o
+}
