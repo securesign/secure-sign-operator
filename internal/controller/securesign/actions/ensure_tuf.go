@@ -56,20 +56,16 @@ func (i tufAction) Handle(ctx context.Context, instance *rhtasv1.Securesign) *ac
 		ensure.Labels[*rhtasv1.Tuf](slices.Collect(maps.Keys(l)), l),
 		ensure.Annotations[*rhtasv1.Tuf](annotations.InheritableAnnotations, instance.Annotations),
 		func(object *rhtasv1.Tuf) error {
-			defaulted := instance.Spec.Tuf.DeepCopy()
-			defaulted.SetDefaults()
-			object.Spec = *defaulted
-			// Auto-wire CTlog binding if not explicitly set.
-			// CTlog is always required; the Ref must point to the CTlog resource
-			// so TUF's watch can trigger reconciliation when CTlog status changes.
-			// ref and url are mutually exclusive, so clear URL when setting Ref.
-			if len(object.Spec.Ctlog) > 0 && object.Spec.Ctlog[0].Ref == nil && object.Spec.Ctlog[0].URL != "" {
-				object.Spec.Ctlog[0].Ref = &rhtasv1.ServiceReferenceRef{
-					Name:      instance.Name,
-					Namespace: instance.Namespace,
-				}
-				object.Spec.Ctlog[0].URL = ""
+			spec := instance.Spec.Tuf.DeepCopy()
+			siblingRef := rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: instance.Name, Namespace: instance.Namespace}, URL: ""}
+			spec.Rekor = defaultLegacyBinding(spec.Rekor, rhtasv1.TufKeyRekor, siblingRef)
+			spec.Fulcio = defaultLegacyBindingWithOIDC(spec.Fulcio, rhtasv1.TufKeyFulcio, siblingRef)
+			spec.Ctlog = defaultLegacyBinding(spec.Ctlog, rhtasv1.TufKeyCTFE, siblingRef)
+			if instance.Spec.TimestampAuthority != nil {
+				spec.Tsa = defaultLegacyBinding(spec.Tsa, rhtasv1.TufKeyTSA, siblingRef)
 			}
+			spec.SetDefaults()
+			object.Spec = *spec
 			return nil
 		},
 	); err != nil {
@@ -116,4 +112,41 @@ func (i tufAction) CopyStatus(ctx context.Context, object *rhtasv1.Tuf, instance
 	}
 
 	return i.ReturnOnChange(i.PersistStatus)(ctx, instance)
+}
+
+// [backwards compatibility] set explicit bindings and bypass the autoloading. This is called only on objects created on 1.5.x release (targetName is defaulted on create otherwise)
+func defaultLegacyBinding(bindings []rhtasv1.TrustRootBinding, name string, siblingRef rhtasv1.ServiceReference) []rhtasv1.TrustRootBinding {
+	if len(bindings) != 1 || bindings[0].TargetName != "" {
+		// this is not case of 1.5.x release, return as is
+		// - never 0 (defaulted on create)
+		// - never > 1 (multiple bindings are not supported)
+		// - targetName is set on create on newer releases
+		return bindings
+	}
+
+	b := &bindings[0]
+	b.TargetName = name
+	if b.SecretRef == nil && b.Ref == nil {
+		// prompt to autoload -> set explicit binding
+		b.ServiceReference = *siblingRef.DeepCopy()
+	}
+	return bindings
+}
+
+func defaultLegacyBindingWithOIDC(bindings []rhtasv1.TrustRootBindingWithOIDC, name string, siblingRef rhtasv1.ServiceReference) []rhtasv1.TrustRootBindingWithOIDC {
+	if len(bindings) != 1 || bindings[0].TargetName != "" {
+		// this is not case of 1.5.x release, return as is
+		// - never 0 (defaulted on create)
+		// - never > 1 (multiple bindings are not supported)
+		// - targetName is set on create on newer releases
+		return bindings
+	}
+
+	b := &bindings[0]
+	b.TargetName = name
+	if b.SecretRef == nil && b.Ref == nil {
+		// prompt to autoload -> set explicit binding
+		b.ServiceReference = *siblingRef.DeepCopy()
+	}
+	return bindings
 }

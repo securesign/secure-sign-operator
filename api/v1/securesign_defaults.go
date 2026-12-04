@@ -44,10 +44,22 @@ func (s *Securesign) SetDefaults() {
 	if len(s.Spec.Tuf.Ctlog) == 0 {
 		s.Spec.Tuf.Ctlog = []TrustRootBinding{{ServiceReference: ServiceReference{Ref: siblingRef}}}
 	}
-	// Tsa is a tri-state pointer, with nil meaning TSA is excluded from the trust root
-	// entirely. Only populate a sibling ref when TimestampAuthority is actually
-	// configured, and only if the user hasn't already set an explicit override.
-	if s.Spec.TimestampAuthority != nil && (s.Spec.Tuf.Tsa == nil || len(*s.Spec.Tuf.Tsa) == 0) {
-		s.Spec.Tuf.Tsa = &[]TrustRootBinding{{ServiceReference: ServiceReference{Ref: siblingRef}}}
+
+	if s.Spec.TimestampAuthority != nil && len(s.Spec.Tuf.Tsa) == 0 {
+		s.Spec.Tuf.Tsa = []TrustRootBinding{{ServiceReference: ServiceReference{Ref: siblingRef}}}
+	}
+
+	// set defaults on tuf bindings - the TargetName compute date so it have to be defaulted right away
+	for i := range s.Spec.Tuf.Rekor {
+		s.Spec.Tuf.Rekor[i].SetDefaults(TufKeyRekor)
+	}
+	for i := range s.Spec.Tuf.Fulcio {
+		s.Spec.Tuf.Fulcio[i].SetDefaults(TufKeyFulcio)
+	}
+	for i := range s.Spec.Tuf.Ctlog {
+		s.Spec.Tuf.Ctlog[i].SetDefaults(TufKeyCTFE)
+	}
+	for i := range s.Spec.Tuf.Tsa {
+		s.Spec.Tuf.Tsa[i].SetDefaults(TufKeyTSA)
 	}
 }

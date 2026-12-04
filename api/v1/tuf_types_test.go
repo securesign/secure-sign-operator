@@ -109,14 +109,6 @@ var _ = Describe("TUF", func() {
 					To(MatchError(ContainSubstring("should be less than or equal to 65535")))
 			})
 
-			It("more than one ctlog binding is rejected", func() {
-				invalidObject := generateMinimalTuf("too-many-ctlog")
-				invalidObject.Spec.Ctlog = []TrustRootBinding{{}, {}}
-				Expect(apierrors.IsInvalid(k8sClient.Create(context.Background(), invalidObject))).To(BeTrue())
-				Expect(k8sClient.Create(context.Background(), invalidObject)).
-					To(MatchError(ContainSubstring("Too many")))
-			})
-
 			When("service URL validation", func() {
 				It("rejects ctlog without scheme", func() {
 					obj := generateMinimalTuf("ctlog-no-scheme")
@@ -170,7 +162,7 @@ var _ = Describe("TUF", func() {
 
 				It("rejects tsa without scheme", func() {
 					obj := generateMinimalTuf("tsa-no-scheme")
-					obj.Spec.Tsa = &[]TrustRootBinding{{ServiceReference: ServiceReference{URL: "tsa:3000"}}}
+					obj.Spec.Tsa = []TrustRootBinding{{ServiceReference: ServiceReference{URL: "tsa:3000"}}}
 					Expect(apierrors.IsInvalid(k8sClient.Create(context.Background(), obj))).To(BeTrue())
 					Expect(k8sClient.Create(context.Background(), obj)).
 						To(MatchError(ContainSubstring("url must follow the pattern scheme://host[:port]")))
@@ -178,7 +170,7 @@ var _ = Describe("TUF", func() {
 
 				It("accepts tsa with scheme", func() {
 					obj := generateMinimalTuf("tsa-valid")
-					obj.Spec.Tsa = &[]TrustRootBinding{{ServiceReference: ServiceReference{URL: "http://tsa:3000"}}}
+					obj.Spec.Tsa = []TrustRootBinding{{ServiceReference: ServiceReference{URL: "http://tsa:3000"}}}
 					Expect(k8sClient.Create(context.Background(), obj)).To(Succeed())
 				})
 
