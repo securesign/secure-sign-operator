@@ -5,15 +5,15 @@ go 1.26.3
 require (
 	github.com/blang/semver/v4 v4.0.0
 	github.com/go-logr/logr v1.4.4
-	github.com/go-sql-driver/mysql v1.10.2
+	github.com/go-sql-driver/mysql v1.11.0
 	github.com/google/go-cmp v0.7.0
 	github.com/google/go-containerregistry v0.22.1
 	github.com/google/trillian v1.8.0
 	github.com/google/uuid v1.6.0
-	github.com/konflux-ci/coverport/instrumentation/go v0.0.0-20261120164020-96782a26f0d7
-	github.com/onsi/ginkgo/v2 v2.34.0
+	github.com/konflux-ci/coverport/instrumentation/go v0.0.0-20261201141127-cb8a794b8f9b
+	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.44.0
-	github.com/openshift/api v0.0.0-20261126211652-889c1f5c276a
+	github.com/openshift/api v0.0.0-20261204184226-25a1772553f7
 	github.com/openshift/controller-runtime-common v0.0.0-20261026124434-bdfc411d93cd
 	github.com/operator-framework/api v0.47.1
 	github.com/operator-framework/operator-lib v0.19.0
