@@ -105,10 +105,10 @@ func RefreshTufRepository(ctx context.Context, cli client.Client, ns string, nam
 	}
 	t.Spec.Rekor[0].URL = rekor.Get(ctx, cli, ns, name).Status.URL
 
-	if t.Spec.Tsa == nil || len(*t.Spec.Tsa) == 0 {
-		t.Spec.Tsa = &[]rhtasv1.TrustRootBinding{{}}
+	if len(t.Spec.Tsa) == 0 {
+		t.Spec.Tsa = []rhtasv1.TrustRootBinding{{}}
 	}
-	(*t.Spec.Tsa)[0].URL = tsa.Get(ctx, cli, ns, name).Status.URL
+	t.Spec.Tsa[0].URL = tsa.Get(ctx, cli, ns, name).Status.URL
 	refreshJob, err := kubernetes.Create(ctx, cli, refreshTufJob(ctx, cli, t))
 	Expect(err).To(Succeed())
 

@@ -23,27 +23,30 @@ import (
 //go:embed testdata/public_key.pem
 var testPEM string
 
-// tufInstance builds a "tuf"/"default" Tuf instance with explicit trust root
-// bindings. Ctlog always autodiscovers (no test needs an explicit Ctlog
-// binding); a nil tsa excludes TSA from the trust root entirely.
-func tufInstance(rekor []rhtasv1.TrustRootBinding, fulcio []rhtasv1.TrustRootBindingWithOIDC, tsa *[]rhtasv1.TrustRootBinding) *rhtasv1.Tuf {
+func tufInstance(spec rhtasv1.TufSpec) *rhtasv1.Tuf {
 	return &rhtasv1.Tuf{
 		ObjectMeta: metav1.ObjectMeta{Name: "tuf", Namespace: "default"},
-		Spec: rhtasv1.TufSpec{
-			Rekor:  rekor,
-			Fulcio: fulcio,
-			Tsa:    tsa,
-		},
+		Spec:       spec,
 		Status: rhtasv1.TufStatus{Conditions: []metav1.Condition{
 			{Type: constants.ReadyCondition, Reason: state.Pending.String(), Status: metav1.ConditionFalse},
 		}},
 	}
 }
 
-// noTSA builds a "tuf" instance with TSA excluded, and rekor/ctlog/fulcio all
-// zero-value bindings (autodiscover) unless overridden by the caller.
-func noTSA() *rhtasv1.Tuf {
-	return tufInstance(nil, nil, nil)
+func referencedTuf() *rhtasv1.Tuf {
+	return tufInstance(rhtasv1.TufSpec{
+		Rekor:  []rhtasv1.TrustRootBinding{referenceBinding("rekor")},
+		Ctlog:  []rhtasv1.TrustRootBinding{referenceBinding("ctlog")},
+		Fulcio: []rhtasv1.TrustRootBindingWithOIDC{{TrustRootBinding: referenceBinding("fulcio")}},
+	})
+}
+
+func referenceBinding(name string) rhtasv1.TrustRootBinding {
+	return rhtasv1.TrustRootBinding{
+		ServiceReference: rhtasv1.ServiceReference{
+			Ref: &rhtasv1.ServiceReferenceRef{Name: name, Namespace: "default"},
+		},
+	}
 }
 
 func readyRekor() *rhtasv1.Rekor {
@@ -105,8 +108,7 @@ func userRef(name, key string) *rhtasv1.SecretKeySelector {
 	}
 }
 
-// explicitSecret builds the Secret a SecretRef-carrying binding points at, so
-// material resolution for that binding succeeds without needing autodiscovery.
+// explicitSecret builds the Secret referenced by a binding.
 func explicitSecret(ns, name, key string) *v1.Secret {
 	return &v1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
@@ -143,8 +145,8 @@ func TestResolveKeys_Handle(t *testing.T) {
 		want     want
 	}{
 		{
-			name:     "all autodiscovered, no TSA",
-			instance: func() *rhtasv1.Tuf { return noTSA() },
+			name:     "referenced components without TSA",
+			instance: referencedTuf,
 			objects:  []client.Object{readyRekor(), readyCTlog(), readyFulcio()},
 			want: want{
 				result: testAction.Return(),
@@ -164,9 +166,11 @@ func TestResolveKeys_Handle(t *testing.T) {
 			},
 		},
 		{
-			name: "all four components including TSA",
+			name: "referenced components including TSA",
 			instance: func() *rhtasv1.Tuf {
-				return tufInstance(nil, nil, &[]rhtasv1.TrustRootBinding{})
+				instance := referencedTuf()
+				instance.Spec.Tsa = []rhtasv1.TrustRootBinding{referenceBinding("tsa")}
+				return instance
 			},
 			objects: []client.Object{readyRekor(), readyCTlog(), readyFulcio(), readyTSA(ns)},
 			want: want{
@@ -182,8 +186,9 @@ func TestResolveKeys_Handle(t *testing.T) {
 		{
 			name: "user-provided secretRef passes through untouched",
 			instance: func() *rhtasv1.Tuf {
-				return tufInstance(
-					[]rhtasv1.TrustRootBinding{explicitBinding("my-secret", "pub")}, nil, nil)
+				return tufInstance(rhtasv1.TufSpec{
+					Rekor: []rhtasv1.TrustRootBinding{explicitBinding("my-secret", "pub")},
+				})
 			},
 			objects: []client.Object{readyCTlog(), readyFulcio(), explicitSecret(ns, "my-secret", "pub")},
 			want: want{
@@ -195,15 +200,15 @@ func TestResolveKeys_Handle(t *testing.T) {
 			},
 		},
 		{
-			name: "mixed — provided and autodiscovery",
+			name: "mixed service and Secret references",
 			instance: func() *rhtasv1.Tuf {
-				return tufInstance(
-					[]rhtasv1.TrustRootBinding{explicitBinding("user-rekor", "key")},
-					[]rhtasv1.TrustRootBindingWithOIDC{{
-						TrustRootBinding: explicitBinding("user-fulcio", "cert"),
-						OIDCIssuers:      []string{"https://oidc.fakeserver.com"},
-					}},
-					nil)
+				instance := referencedTuf()
+				instance.Spec.Rekor[0] = explicitBinding("user-rekor", "key")
+				instance.Spec.Fulcio[0] = rhtasv1.TrustRootBindingWithOIDC{
+					TrustRootBinding: explicitBinding("user-fulcio", "cert"),
+					OIDCIssuers:      []string{"https://oidc.fakeserver.com"},
+				}
+				return instance
 			},
 			objects: []client.Object{readyCTlog(), explicitSecret(ns, "user-rekor", "key"), explicitSecret(ns, "user-fulcio", "cert")},
 			want: want{
@@ -228,7 +233,7 @@ func TestResolveKeys_Handle(t *testing.T) {
 		{
 			name: "TSA excluded, stale status and condition are dropped",
 			instance: func() *rhtasv1.Tuf {
-				instance := noTSA()
+				instance := referencedTuf()
 				instance.Status.Keys = []rhtasv1.TufKeyStatus{
 					{Name: trustroot.TSA.String(), SecretRef: userRef("stale-tsa", "key")},
 				}
@@ -237,10 +242,11 @@ func TestResolveKeys_Handle(t *testing.T) {
 				})
 				return instance
 			},
-			objects: []client.Object{readyRekor(), readyCTlog(), readyFulcio()},
+			objects: []client.Object{readyRekor(), readyCTlog(), readyFulcio(), readyTSA(ns)},
 			want: want{
 				result: testAction.Return(),
 				verify: func(g Gomega, instance *rhtasv1.Tuf, c client.Client) {
+					g.Expect(instance.Status.Keys).To(HaveLen(3))
 					for _, k := range instance.Status.Keys {
 						g.Expect(k.Name).ToNot(Equal(trustroot.TSA.String()))
 					}
@@ -251,15 +257,16 @@ func TestResolveKeys_Handle(t *testing.T) {
 		{
 			name: "no changes needed, continues without persisting",
 			instance: func() *rhtasv1.Tuf {
-				instance := noTSA()
-				instance.Status.Keys = []rhtasv1.TufKeyStatus{
-					{Name: trustroot.Rekor.String(), SecretRef: &rhtasv1.SecretKeySelector{LocalObjectReference: rhtasv1.LocalObjectReference{Name: tufSecretName()}, Key: trustroot.Rekor.String()}},
-					{Name: trustroot.CTFE.String(), SecretRef: &rhtasv1.SecretKeySelector{LocalObjectReference: rhtasv1.LocalObjectReference{Name: tufSecretName()}, Key: trustroot.CTFE.String()}},
-					{Name: trustroot.Fulcio.String(), SecretRef: &rhtasv1.SecretKeySelector{LocalObjectReference: rhtasv1.LocalObjectReference{Name: tufSecretName()}, Key: trustroot.Fulcio.String()}},
+				instance := referencedTuf()
+				for _, key := range trustroot.ActiveKeys(instance) {
+					name := key.String()
+					instance.Status.Keys = append(instance.Status.Keys, rhtasv1.TufKeyStatus{
+						Name: name, SecretRef: userRef(tufSecretName(), name),
+					})
+					meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
+						Type: name, Status: metav1.ConditionTrue, Reason: state.Ready.String(),
+					})
 				}
-				meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{Type: trustroot.Rekor.String(), Status: metav1.ConditionTrue, Reason: state.Ready.String()})
-				meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{Type: trustroot.CTFE.String(), Status: metav1.ConditionTrue, Reason: state.Ready.String()})
-				meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{Type: trustroot.Fulcio.String(), Status: metav1.ConditionTrue, Reason: state.Ready.String()})
 				return instance
 			},
 			objects: []client.Object{readyRekor(), readyCTlog(), readyFulcio()},
@@ -271,8 +278,8 @@ func TestResolveKeys_Handle(t *testing.T) {
 			},
 		},
 		{
-			name:     "component not ready — requeue",
-			instance: func() *rhtasv1.Tuf { return noTSA() },
+			name:     "referenced component not ready, requeues",
+			instance: referencedTuf,
 			objects: []client.Object{
 				&rhtasv1.Rekor{
 					ObjectMeta: metav1.ObjectMeta{Name: "rekor", Namespace: ns},
@@ -290,9 +297,13 @@ func TestResolveKeys_Handle(t *testing.T) {
 			},
 		},
 		{
-			name:     "no component instance — requeue",
-			instance: func() *rhtasv1.Tuf { return noTSA() },
-			objects:  []client.Object{readyCTlog(), readyFulcio()},
+			name: "referenced component missing, requeues",
+			instance: func() *rhtasv1.Tuf {
+				instance := referencedTuf()
+				instance.Spec.Rekor[0] = referenceBinding("missing-rekor")
+				return instance
+			},
+			objects: []client.Object{readyRekor(), readyCTlog(), readyFulcio()},
 			want: want{
 				result: testAction.RequeueAfter(5 * time.Second),
 				verify: func(g Gomega, instance *rhtasv1.Tuf, c client.Client) {
@@ -301,8 +312,8 @@ func TestResolveKeys_Handle(t *testing.T) {
 			},
 		},
 		{
-			name:     "component ready but trust material empty — requeue",
-			instance: func() *rhtasv1.Tuf { return noTSA() },
+			name:     "referenced component has no trust material, requeues",
+			instance: referencedTuf,
 			objects: []client.Object{
 				&rhtasv1.Rekor{
 					ObjectMeta: metav1.ObjectMeta{Name: "rekor", Namespace: ns},
@@ -359,7 +370,7 @@ func TestResolveKeys_CanHandle(t *testing.T) {
 	}{
 		{
 			name:      "pending state",
-			instance:  noTSA(),
+			instance:  referencedTuf(),
 			canHandle: true,
 		},
 		{

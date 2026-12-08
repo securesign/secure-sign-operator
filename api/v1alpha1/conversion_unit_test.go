@@ -17,7 +17,9 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	rhtasv1 "github.com/securesign/operator/api/v1"
@@ -53,6 +55,7 @@ func TestSecuresignConversionUnit(t *testing.T) {
 		{
 			name: "empty spec round-trips",
 			hub: func() *rhtasv1.Securesign {
+				tufService := rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: "test", Namespace: "default"}}
 				// Enabled fields must be explicitly set: v1alpha1 uses bare bool, so
 				// nil *bool → false → &false after roundtrip. In production the CRD
 				// defaulter guarantees these are never nil.
@@ -82,9 +85,9 @@ func TestSecuresignConversionUnit(t *testing.T) {
 						},
 						Tuf: rhtasv1.TufSpec{
 							Ingress: rhtasv1.Ingress{Enabled: ptr.To(false)},
-							Ctlog:   []rhtasv1.TrustRootBinding{{}},
-							Rekor:   []rhtasv1.TrustRootBinding{{}},
-							Fulcio:  []rhtasv1.TrustRootBindingWithOIDC{{}},
+							Ctlog:   []rhtasv1.TrustRootBinding{{ServiceReference: tufService, TargetName: rhtasv1.TufKeyCTFE}},
+							Rekor:   []rhtasv1.TrustRootBinding{{ServiceReference: tufService, TargetName: rhtasv1.TufKeyRekor}},
+							Fulcio:  []rhtasv1.TrustRootBindingWithOIDC{{TrustRootBinding: rhtasv1.TrustRootBinding{ServiceReference: tufService, TargetName: rhtasv1.TufKeyFulcio}}},
 						},
 					},
 				}
@@ -107,6 +110,7 @@ func TestSecuresignConversionUnit(t *testing.T) {
 		{
 			name: "full spec with all components",
 			hub: func() *rhtasv1.Securesign {
+				tufService := rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: "test", Namespace: "ns"}}
 				return &rhtasv1.Securesign{
 					ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "ns"},
 					Spec: rhtasv1.SecuresignSpec{
@@ -150,9 +154,10 @@ func TestSecuresignConversionUnit(t *testing.T) {
 						},
 						Tuf: rhtasv1.TufSpec{
 							Ingress: rhtasv1.Ingress{Enabled: ptr.To(false)},
-							Ctlog:   []rhtasv1.TrustRootBinding{{ServiceReference: rhtasv1.ServiceReference{URL: "///trusted-artifact-signer"}}},
-							Rekor:   []rhtasv1.TrustRootBinding{{}},
-							Fulcio:  []rhtasv1.TrustRootBindingWithOIDC{{}},
+							Ctlog:   []rhtasv1.TrustRootBinding{{ServiceReference: tufService, TargetName: rhtasv1.TufKeyCTFE}},
+							Rekor:   []rhtasv1.TrustRootBinding{{ServiceReference: tufService, TargetName: rhtasv1.TufKeyRekor}},
+							Fulcio:  []rhtasv1.TrustRootBindingWithOIDC{{TrustRootBinding: rhtasv1.TrustRootBinding{ServiceReference: tufService, TargetName: rhtasv1.TufKeyFulcio}}},
+							Tsa:     []rhtasv1.TrustRootBinding{{ServiceReference: tufService, TargetName: rhtasv1.TufKeyTSA}},
 						},
 						TimestampAuthority: &rhtasv1.TimestampAuthoritySpec{
 							Signer: rhtasv1.TimestampAuthoritySigner{
@@ -194,11 +199,11 @@ func TestSecuresignConversionUnit(t *testing.T) {
 							TreeID: ptr.To[int64](67890),
 						},
 						Tuf: TufSpec{
-							Ctlog: CtlogService{Prefix: "trusted-artifact-signer"},
 							Keys: []TufKey{
 								{Name: "rekor.pub"},
 								{Name: "ctfe.pub"},
 								{Name: "fulcio_v1.crt.pem"},
+								{Name: rhtasv1.TufKeyTSA},
 							},
 						},
 						TimestampAuthority: &TimestampAuthoritySpec{
@@ -245,6 +250,159 @@ func TestSecuresignConversionUnit(t *testing.T) {
 			if !equality.Semantic.DeepEqual(expectedHub, gotHub) {
 				t.Errorf("v1alpha1 -> v1 mismatch (-want +got):\n%s", cmp.Diff(expectedHub, gotHub))
 			}
+		})
+	}
+}
+
+func TestLegacySecuresignTufBindings(t *testing.T) {
+	legacy := &Securesign{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "upgrade"},
+		Spec: SecuresignSpec{
+			Tuf: TufSpec{
+				Ctlog: CtlogService{Prefix: "trusted-artifact-signer"},
+				Keys: []TufKey{
+					{Name: rhtasv1.TufKeyRekor},
+					{Name: rhtasv1.TufKeyCTFE},
+					{Name: rhtasv1.TufKeyFulcio},
+					{Name: rhtasv1.TufKeyTSA},
+				},
+			},
+			TimestampAuthority: &TimestampAuthoritySpec{},
+		},
+	}
+	sibling := rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: legacy.Name, Namespace: legacy.Namespace}}
+	want := rhtasv1.TrustRootSnapshot{
+		Rekor: []rhtasv1.TrustRootBinding{{ServiceReference: sibling, TargetName: rhtasv1.TufKeyRekor}},
+		Ctlog: []rhtasv1.TrustRootBinding{{ServiceReference: sibling, TargetName: rhtasv1.TufKeyCTFE}},
+		Fulcio: []rhtasv1.TrustRootBindingWithOIDC{{TrustRootBinding: rhtasv1.TrustRootBinding{
+			ServiceReference: sibling, TargetName: rhtasv1.TufKeyFulcio,
+		}}},
+		Tsa: []rhtasv1.TrustRootBinding{{ServiceReference: sibling, TargetName: rhtasv1.TufKeyTSA}},
+	}
+
+	hub := &rhtasv1.Securesign{}
+	if err := legacy.ConvertTo(hub); err != nil {
+		t.Fatalf("ConvertTo failed: %v", err)
+	}
+	spec := hub.Spec.Tuf
+	got := rhtasv1.TrustRootSnapshot{Rekor: spec.Rekor, Ctlog: spec.Ctlog, Fulcio: spec.Fulcio, Tsa: spec.Tsa}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("legacy TUF bindings mismatch (-want +got):\n%s", diff)
+	}
+
+	legacy.Spec.Tuf.Rekor.Address = "https://rekor.example.com"
+	legacy.Spec.Tuf.Keys = []TufKey{
+		{
+			Name:      rhtasv1.TufKeyRekor,
+			SecretRef: &SecretKeySelector{LocalObjectReference: LocalObjectReference{Name: "custom-keys"}, Key: "public"},
+		},
+		{Name: rhtasv1.TufKeyCTFE},
+		{Name: rhtasv1.TufKeyFulcio},
+	}
+	legacy.Spec.Tuf.Ctlog.Prefix = "custom-entry"
+	legacy.Spec.Tuf.Fulcio.Address = "https://fulcio.example.com"
+	hub = &rhtasv1.Securesign{}
+	if err := legacy.ConvertTo(hub); err != nil {
+		t.Fatalf("ConvertTo failed: %v", err)
+	}
+	want.Rekor[0] = rhtasv1.TrustRootBinding{
+		ServiceReference: rhtasv1.ServiceReference{URL: "https://rekor.example.com"},
+		SecretRef:        &rhtasv1.SecretKeySelector{LocalObjectReference: rhtasv1.LocalObjectReference{Name: "custom-keys"}, Key: "public"},
+		TargetName:       rhtasv1.TufKeyRekor,
+	}
+	want.Tsa = nil
+	spec = hub.Spec.Tuf
+	got = rhtasv1.TrustRootSnapshot{Rekor: spec.Rekor, Ctlog: spec.Ctlog, Fulcio: spec.Fulcio, Tsa: spec.Tsa}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("legacy TUF endpoint overrides mismatch (-want +got):\n%s", diff)
+	}
+
+	roundTripped := &Securesign{}
+	if err := roundTripped.ConvertFrom(hub); err != nil {
+		t.Fatalf("ConvertFrom failed: %v", err)
+	}
+	if diff := cmp.Diff(legacy.Spec.Tuf.Keys, roundTripped.Spec.Tuf.Keys); diff != "" {
+		t.Errorf("legacy TUF key selection changed on round-trip (-want +got):\n%s", diff)
+	}
+}
+
+func TestLegacyTufKeyRemoval(t *testing.T) {
+	binding := func(target, service string) rhtasv1.TrustRootBinding {
+		return rhtasv1.TrustRootBinding{
+			TargetName: target,
+			ServiceReference: rhtasv1.ServiceReference{
+				Ref: &rhtasv1.ServiceReferenceRef{Name: service, Namespace: "default"},
+			},
+		}
+	}
+	spec := rhtasv1.TufSpec{
+		Rekor: []rhtasv1.TrustRootBinding{binding(rhtasv1.TufKeyRekor, "rekor"), binding("custom-rekor.pub", "custom-rekor")},
+		Ctlog: []rhtasv1.TrustRootBinding{binding(rhtasv1.TufKeyCTFE, "ctlog"), binding("custom-ctfe.pub", "custom-ctlog")},
+		Fulcio: []rhtasv1.TrustRootBindingWithOIDC{
+			{TrustRootBinding: binding(rhtasv1.TufKeyFulcio, "fulcio")},
+			{TrustRootBinding: binding("custom-fulcio.pem", "custom-fulcio"), OIDCIssuers: []string{"https://issuer.example.com"}},
+		},
+		Tsa: []rhtasv1.TrustRootBinding{binding(rhtasv1.TufKeyTSA, "tsa"), binding("custom-tsa.pem", "custom-tsa")},
+	}
+	bindings := func(spec rhtasv1.TufSpec) rhtasv1.TrustRootSnapshot {
+		return rhtasv1.TrustRootSnapshot{Rekor: spec.Rekor, Ctlog: spec.Ctlog, Fulcio: spec.Fulcio, Tsa: spec.Tsa}
+	}
+	tests := []struct {
+		key    string
+		remove func(*rhtasv1.TrustRootSnapshot)
+	}{
+		{key: rhtasv1.TufKeyRekor, remove: func(c *rhtasv1.TrustRootSnapshot) { c.Rekor = c.Rekor[1:] }},
+		{key: rhtasv1.TufKeyCTFE, remove: func(c *rhtasv1.TrustRootSnapshot) { c.Ctlog = c.Ctlog[1:] }},
+		{key: rhtasv1.TufKeyFulcio, remove: func(c *rhtasv1.TrustRootSnapshot) { c.Fulcio = c.Fulcio[1:] }},
+		{key: rhtasv1.TufKeyTSA, remove: func(c *rhtasv1.TrustRootSnapshot) { c.Tsa = c.Tsa[1:] }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.key, func(t *testing.T) {
+			want := bindings(spec)
+			tt.remove(&want)
+			removeKey := func(t *testing.T, spec *TufSpec) {
+				t.Helper()
+				index := slices.IndexFunc(spec.Keys, func(k TufKey) bool { return k.Name == tt.key })
+				if index < 0 {
+					t.Fatalf("expected legacy key %q before deletion", tt.key)
+				}
+				spec.Keys = slices.Delete(spec.Keys, index, index+1)
+			}
+			checkBindings := func(t *testing.T, got rhtasv1.TufSpec) {
+				t.Helper()
+				if diff := cmp.Diff(want, bindings(got)); diff != "" {
+					t.Errorf("TUF bindings mismatch (-want +got):\n%s", diff)
+				}
+			}
+
+			t.Run("Tuf", func(t *testing.T) {
+				spoke := &Tuf{}
+				if err := spoke.ConvertFrom(&rhtasv1.Tuf{Spec: spec}); err != nil {
+					t.Fatalf("ConvertFrom failed: %v", err)
+				}
+				removeKey(t, &spoke.Spec)
+				got := &rhtasv1.Tuf{}
+				if err := spoke.ConvertTo(got); err != nil {
+					t.Fatalf("ConvertTo failed: %v", err)
+				}
+				checkBindings(t, got.Spec)
+			})
+
+			t.Run("Securesign", func(t *testing.T) {
+				spoke := &Securesign{}
+				if err := spoke.ConvertFrom(&rhtasv1.Securesign{Spec: rhtasv1.SecuresignSpec{
+					Tuf:                spec,
+					TimestampAuthority: &rhtasv1.TimestampAuthoritySpec{},
+				}}); err != nil {
+					t.Fatalf("ConvertFrom failed: %v", err)
+				}
+				removeKey(t, &spoke.Spec.Tuf)
+				got := &rhtasv1.Securesign{}
+				if err := spoke.ConvertTo(got); err != nil {
+					t.Fatalf("ConvertTo failed: %v", err)
+				}
+				checkBindings(t, got.Spec.Tuf)
+			})
 		})
 	}
 }
@@ -966,10 +1124,21 @@ func TestTufConversionUnit(t *testing.T) {
 			hub: &rhtasv1.Tuf{
 				ObjectMeta: metav1.ObjectMeta{Name: "tuf", Namespace: "default"},
 				Spec: rhtasv1.TufSpec{
-					Port:    80,
-					Ctlog:   []rhtasv1.TrustRootBinding{{ServiceReference: rhtasv1.ServiceReference{URL: "http://ctlog:6963/trusted-artifact-signer"}}},
-					Fulcio:  []rhtasv1.TrustRootBindingWithOIDC{{TrustRootBinding: rhtasv1.TrustRootBinding{ServiceReference: rhtasv1.ServiceReference{URL: "http://fulcio:5554"}}}},
-					Rekor:   []rhtasv1.TrustRootBinding{{ServiceReference: rhtasv1.ServiceReference{URL: "http://rekor:3000"}}},
+					Port: 80,
+					Ctlog: []rhtasv1.TrustRootBinding{{
+						ServiceReference: rhtasv1.ServiceReference{URL: "http://ctlog:6963/trusted-artifact-signer"},
+						TargetName:       rhtasv1.TufKeyCTFE,
+					}},
+					Fulcio: []rhtasv1.TrustRootBindingWithOIDC{{
+						TrustRootBinding: rhtasv1.TrustRootBinding{
+							ServiceReference: rhtasv1.ServiceReference{URL: "http://fulcio:5554"},
+							TargetName:       rhtasv1.TufKeyFulcio,
+						},
+					}},
+					Rekor: []rhtasv1.TrustRootBinding{{
+						ServiceReference: rhtasv1.ServiceReference{URL: "http://rekor:3000"},
+						TargetName:       rhtasv1.TufKeyRekor,
+					}},
 					Ingress: rhtasv1.Ingress{Enabled: ptr.To(false)},
 				},
 			},
@@ -1010,6 +1179,102 @@ func TestTufConversionUnit(t *testing.T) {
 				t.Errorf("mismatch (-want +got):\n%s", cmp.Diff(tt.hub, gotHub))
 			}
 		})
+	}
+}
+
+// TestTufCustomTargetNameRoundTrip ensures both directions match by TargetName:
+// hub→spoke populates the alpha slot from the legacy-named binding (not index 0),
+// and spoke→hub merges annotation fields only onto the same-named binding.
+func TestTufCustomTargetNameRoundTrip(t *testing.T) {
+	start := metav1.NewTime(time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC))
+	end := metav1.NewTime(time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC))
+	hub := &rhtasv1.Tuf{
+		ObjectMeta: metav1.ObjectMeta{Name: "tuf", Namespace: "default"},
+		Spec: rhtasv1.TufSpec{
+			Port: 80,
+			// Custom bindings first so index-[0] conversion would pick the wrong
+			// key; hub→spoke must select the legacy TargetName by name.
+			Ctlog: []rhtasv1.TrustRootBinding{
+				{
+					ServiceReference: rhtasv1.ServiceReference{URL: "http://ctlog-extra:6963/extra"},
+					TargetName:       "custom-ctfe.pub",
+					ValidFor:         &rhtasv1.ValidFor{Start: &start},
+				},
+				{
+					ServiceReference: rhtasv1.ServiceReference{
+						Ref: &rhtasv1.ServiceReferenceRef{Name: "ctlog", Namespace: "default"},
+					},
+					TargetName: rhtasv1.TufKeyCTFE,
+					ValidFor:   &rhtasv1.ValidFor{Start: &start, End: &end},
+				},
+			},
+			Fulcio: []rhtasv1.TrustRootBindingWithOIDC{
+				{
+					TrustRootBinding: rhtasv1.TrustRootBinding{
+						ServiceReference: rhtasv1.ServiceReference{URL: "http://fulcio-extra:5554"},
+						TargetName:       "custom-fulcio.crt.pem",
+					},
+					OIDCIssuers: []string{"https://extra-oidc.example.com"},
+				},
+				{
+					TrustRootBinding: rhtasv1.TrustRootBinding{
+						ServiceReference: rhtasv1.ServiceReference{
+							Ref: &rhtasv1.ServiceReferenceRef{Name: "fulcio", Namespace: "default"},
+						},
+						TargetName: rhtasv1.TufKeyFulcio,
+						ValidFor:   &rhtasv1.ValidFor{Start: &start},
+					},
+					OIDCIssuers: []string{"https://oidc.example.com"},
+				},
+			},
+			Rekor: []rhtasv1.TrustRootBinding{
+				{
+					ServiceReference: rhtasv1.ServiceReference{URL: "http://rekor-extra:3000"},
+					TargetName:       "custom-rekor.pub",
+				},
+				{
+					ServiceReference: rhtasv1.ServiceReference{
+						Ref: &rhtasv1.ServiceReferenceRef{Name: "rekor", Namespace: "default"},
+					},
+					TargetName: rhtasv1.TufKeyRekor,
+					ValidFor:   &rhtasv1.ValidFor{End: &end},
+				},
+			},
+			Tsa: []rhtasv1.TrustRootBinding{
+				{
+					ServiceReference: rhtasv1.ServiceReference{URL: "http://tsa-extra:3000"},
+					TargetName:       "custom-tsa.pem",
+				},
+				{
+					ServiceReference: rhtasv1.ServiceReference{
+						Ref: &rhtasv1.ServiceReferenceRef{Name: "tsa", Namespace: "default"},
+					},
+					TargetName: rhtasv1.TufKeyTSA,
+				},
+			},
+			Ingress: rhtasv1.Ingress{Enabled: ptr.To(false)},
+		},
+	}
+
+	spoke := &Tuf{}
+	if err := spoke.ConvertFrom(hub); err != nil {
+		t.Fatalf("ConvertFrom failed: %v", err)
+	}
+	got := &rhtasv1.Tuf{}
+	if err := spoke.ConvertTo(got); err != nil {
+		t.Fatalf("ConvertTo failed: %v", err)
+	}
+	if !equality.Semantic.DeepEqual(hub.Spec.Ctlog, got.Spec.Ctlog) {
+		t.Errorf("Ctlog mismatch (-want +got):\n%s", cmp.Diff(hub.Spec.Ctlog, got.Spec.Ctlog))
+	}
+	if !equality.Semantic.DeepEqual(hub.Spec.Rekor, got.Spec.Rekor) {
+		t.Errorf("Rekor mismatch (-want +got):\n%s", cmp.Diff(hub.Spec.Rekor, got.Spec.Rekor))
+	}
+	if !equality.Semantic.DeepEqual(hub.Spec.Fulcio, got.Spec.Fulcio) {
+		t.Errorf("Fulcio mismatch (-want +got):\n%s", cmp.Diff(hub.Spec.Fulcio, got.Spec.Fulcio))
+	}
+	if !equality.Semantic.DeepEqual(hub.Spec.Tsa, got.Spec.Tsa) {
+		t.Errorf("Tsa mismatch (-want +got):\n%s", cmp.Diff(hub.Spec.Tsa, got.Spec.Tsa))
 	}
 }
 
