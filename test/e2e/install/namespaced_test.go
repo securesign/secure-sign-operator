@@ -290,7 +290,7 @@ var _ = Describe("Install components to separate namespaces", Ordered, func() {
 						},
 					},
 				},
-				Tsa: &[]rhtasv1.TrustRootBinding{
+				Tsa: []rhtasv1.TrustRootBinding{
 					{
 						SecretRef: &rhtasv1.SecretKeySelector{
 							LocalObjectReference: rhtasv1.LocalObjectReference{
@@ -372,7 +372,7 @@ var _ = Describe("Install components to separate namespaces", Ordered, func() {
 			tufObject.Spec.Fulcio[0].URL = fulcio.Get(ctx, cli, namespaces["fulcio"].Name, fulcioObject.Name).Status.URL
 			tufObject.Spec.Fulcio[0].OIDCIssuers = []string{support.OidcIssuerUrl()}
 			tufObject.Spec.Rekor[0].URL = rekor.Get(ctx, cli, namespaces["rekor"].Name, rekorObject.Name).Status.URL
-			(*tufObject.Spec.Tsa)[0].URL = tsa.Get(ctx, cli, namespaces["tsa"].Name, tsaObject.Name).Status.URL
+			tufObject.Spec.Tsa[0].URL = tsa.Get(ctx, cli, namespaces["tsa"].Name, tsaObject.Name).Status.URL
 			tufObject.Spec.Ctlog[0].URL = ctlog.Get(ctx, cli, namespaces["ctlog"].Name, ctlogObject.Name).Status.URL
 			Expect(cli.Create(ctx, tufObject)).To(Succeed())
 			tuf.Verify(ctx, cli, namespaces["tuf"].Name, tufObject.Name)

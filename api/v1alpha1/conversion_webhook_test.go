@@ -164,7 +164,7 @@ var _ = Describe("Conversion webhook", func() {
 	})
 
 	Context("Tuf", func() {
-		It("should preserve trust root bindings across versions, and TSA inclusion via Keys presence", func() {
+		It("should expose only configured trust root bindings in v1alpha1", func() {
 			v1obj := &rhtasv1.Tuf{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "tuf-keys-test",
@@ -172,12 +172,15 @@ var _ = Describe("Conversion webhook", func() {
 				},
 				Spec: rhtasv1.TufSpec{
 					Port: 80,
-					Rekor: []rhtasv1.TrustRootBinding{{
-						SecretRef: &rhtasv1.SecretKeySelector{
-							LocalObjectReference: rhtasv1.LocalObjectReference{Name: "rekor-key"},
-							Key:                  "public",
+					Rekor: []rhtasv1.TrustRootBinding{
+						{
+							TargetName: rhtasv1.TufKeyRekor,
+							SecretRef: &rhtasv1.SecretKeySelector{
+								LocalObjectReference: rhtasv1.LocalObjectReference{Name: "rekor-key"},
+								Key:                  "public",
+							},
 						},
-					}},
+					},
 					// Tsa left nil: excluded from the trust root.
 				},
 			}
@@ -187,18 +190,91 @@ var _ = Describe("Conversion webhook", func() {
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "tuf-keys-test", Namespace: testNs}, v1alpha1obj)).To(Succeed())
 			Expect(v1alpha1obj.Spec.Port).To(Equal(int32(80)))
 
-			byName := map[string]TufKey{}
-			for _, k := range v1alpha1obj.Spec.Keys {
-				byName[k.Name] = k
+			Expect(v1alpha1obj.Spec.Keys).To(Equal([]TufKey{{
+				Name: rhtasv1.TufKeyRekor,
+				SecretRef: &SecretKeySelector{
+					LocalObjectReference: LocalObjectReference{Name: "rekor-key"},
+					Key:                  "public",
+				},
+			}}))
+		})
+
+		It("should preserve trust root bindings after a v1alpha1 update with no visible keys", func() {
+			v1obj := &rhtasv1.Tuf{
+				ObjectMeta: metav1.ObjectMeta{Name: "tuf-defaulted-keys", Namespace: testNs},
+				Spec: rhtasv1.TufSpec{
+					Rekor: []rhtasv1.TrustRootBinding{{
+						ServiceReference: rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: "rekor", Namespace: testNs}},
+					}},
+				},
 			}
-			Expect(byName).To(HaveKey("rekor.pub"))
-			Expect(byName["rekor.pub"].SecretRef).To(Equal(&SecretKeySelector{
-				LocalObjectReference: LocalObjectReference{Name: "rekor-key"},
-				Key:                  "public",
+			Expect(k8sClient.Create(ctx, v1obj)).To(Succeed())
+			Expect(v1obj.Spec.Rekor[0].TargetName).To(Equal("rekor-rekor.pub"))
+
+			key := getKey(v1obj)
+			v1alpha1obj := &Tuf{}
+			Expect(k8sClient.Get(ctx, key, v1alpha1obj)).To(Succeed())
+			Expect(v1alpha1obj.Spec.Keys).To(BeEmpty())
+			v1alpha1obj.Spec.Port = 8080
+			Expect(k8sClient.Update(ctx, v1alpha1obj)).To(Succeed())
+
+			v1ReadBack := &rhtasv1.Tuf{}
+			Expect(k8sClient.Get(ctx, key, v1ReadBack)).To(Succeed())
+			Expect(v1ReadBack.Spec.Port).To(Equal(int32(8080)))
+			Expect(v1ReadBack.Spec.Rekor).To(Equal(v1obj.Spec.Rekor))
+			Expect(v1ReadBack.Spec.Ctlog).To(BeEmpty())
+			Expect(v1ReadBack.Spec.Fulcio).To(BeEmpty())
+			Expect(v1ReadBack.Spec.Tsa).To(BeEmpty())
+
+			By("adding a TSA endpoint through v1alpha1")
+			v1alpha1obj.Spec.Tsa.Address = "https://tsa.example.com"
+			Expect(k8sClient.Update(ctx, v1alpha1obj)).To(Succeed())
+			Expect(k8sClient.Get(ctx, key, v1ReadBack)).To(Succeed())
+			Expect(v1ReadBack.Spec.Tsa).To(Equal([]rhtasv1.TrustRootBinding{{
+				TargetName:       rhtasv1.TufKeyTSA,
+				ServiceReference: rhtasv1.ServiceReference{URL: "https://tsa.example.com"},
+			}}))
+		})
+
+		It("should merge added and edited legacy bindings from a v1alpha1 update", func() {
+			v1obj := &rhtasv1.Tuf{
+				ObjectMeta: metav1.ObjectMeta{Name: "tuf-legacy-binding-edits", Namespace: testNs},
+				Spec: rhtasv1.TufSpec{
+					Rekor: []rhtasv1.TrustRootBinding{{
+						TargetName:       "rekor-prod.pub",
+						ServiceReference: rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: "rekor-prod", Namespace: testNs}},
+					}},
+					Fulcio: []rhtasv1.TrustRootBindingWithOIDC{{
+						TrustRootBinding: rhtasv1.TrustRootBinding{
+							TargetName:       rhtasv1.TufKeyFulcio,
+							ServiceReference: rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: "fulcio", Namespace: testNs}},
+						},
+						OIDCIssuers: []string{"https://issuer.example.com"},
+					}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, v1obj)).To(Succeed())
+
+			key := getKey(v1obj)
+			v1alpha1obj := &Tuf{}
+			Expect(k8sClient.Get(ctx, key, v1alpha1obj)).To(Succeed())
+			Expect(v1alpha1obj.Spec.Keys).To(HaveExactElements(TufKey{Name: rhtasv1.TufKeyFulcio}))
+			v1alpha1obj.Spec.Keys = append(v1alpha1obj.Spec.Keys, TufKey{
+				Name:      rhtasv1.TufKeyRekor,
+				SecretRef: &SecretKeySelector{LocalObjectReference: LocalObjectReference{Name: "rekor-key"}, Key: "public"},
+			})
+			v1alpha1obj.Spec.Fulcio.Address = "https://fulcio.example.com"
+			Expect(k8sClient.Update(ctx, v1alpha1obj)).To(Succeed())
+
+			v1ReadBack := &rhtasv1.Tuf{}
+			Expect(k8sClient.Get(ctx, key, v1ReadBack)).To(Succeed())
+			Expect(v1ReadBack.Spec.Rekor).To(HaveExactElements(v1obj.Spec.Rekor[0], rhtasv1.TrustRootBinding{
+				TargetName: rhtasv1.TufKeyRekor,
+				SecretRef:  &rhtasv1.SecretKeySelector{LocalObjectReference: rhtasv1.LocalObjectReference{Name: "rekor-key"}, Key: "public"},
 			}))
-			Expect(byName).To(HaveKey("ctfe.pub"))
-			Expect(byName).To(HaveKey("fulcio_v1.crt.pem"))
-			Expect(byName).ToNot(HaveKey("tsa.certchain.pem"))
+			wantFulcio := v1obj.Spec.Fulcio[0]
+			wantFulcio.ServiceReference = rhtasv1.ServiceReference{URL: "https://fulcio.example.com"}
+			Expect(v1ReadBack.Spec.Fulcio).To(HaveExactElements(wantFulcio))
 		})
 	})
 

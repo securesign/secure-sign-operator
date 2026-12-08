@@ -162,7 +162,7 @@ var _ = Describe("TSA update", Ordered, func() {
 		It("update TUF deployment", func(ctx SpecContext) {
 			Eventually(func(g Gomega) error {
 				g.Expect(cli.Get(ctx, runtimeCli.ObjectKeyFromObject(s), s)).To(Succeed())
-				s.Spec.Tuf.Tsa = &[]rhtasv1.TrustRootBinding{
+				s.Spec.Tuf.Tsa = []rhtasv1.TrustRootBinding{
 					{
 						SecretRef: &rhtasv1.SecretKeySelector{
 							LocalObjectReference: rhtasv1.LocalObjectReference{
