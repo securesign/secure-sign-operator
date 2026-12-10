@@ -1,6 +1,8 @@
 package v1alpha1
 
 import (
+	"slices"
+
 	rhtasv1 "github.com/securesign/operator/api/v1"
 	utilconversion "github.com/securesign/operator/internal/conversion"
 	apiconversion "k8s.io/apimachinery/pkg/conversion"
@@ -36,40 +38,74 @@ func (src *Tuf) ConvertTo(dstRaw conversion.Hub) error {
 	dst.Spec.TrustedCA = restored.Spec.TrustedCA
 	dst.Spec.Ingress.Annotations = restored.Spec.Ingress.Annotations
 
-	restoreBindingRef(dst.Spec.Rekor, restored.Spec.Rekor)
-	// v1alpha1 inject prefix into URL - we need to restore empty URL to allow ref resolution
-	if len(dst.Spec.Ctlog) > 0 && len(restored.Spec.Ctlog) > 0 &&
-		restored.Spec.Ctlog[0].URL == "" && dst.Spec.Ctlog[0].URL == "///trusted-artifact-signer" { //nolint:goconst
-		dst.Spec.Ctlog[0].URL = ""
-	}
-	// Note: v1alpha1 has static prefix binding (https://github.com/securesign/operator/blob/main/api/v1alpha1/common.go#L91)
-	// Users don't expect autoloading in v1alpha1, so we preserve the static prefix-based URL.
-	// CTlog instance can have a different name than the Tuf resource, so we don't auto-set Ref here.
-	restoreBindingRef(dst.Spec.Ctlog, restored.Spec.Ctlog)
-	if len(dst.Spec.Fulcio) > 0 && len(restored.Spec.Fulcio) > 0 {
-		if dst.Spec.Fulcio[0].URL == "" {
-			dst.Spec.Fulcio[0].Ref = restored.Spec.Fulcio[0].Ref
-		}
-		dst.Spec.Fulcio[0].OIDCIssuers = restored.Spec.Fulcio[0].OIDCIssuers
-	}
-	if dst.Spec.Tsa != nil && restored.Spec.Tsa != nil {
-		restoreBindingRef(*dst.Spec.Tsa, *restored.Spec.Tsa)
-	}
+	restoreTufBindings(&src.Spec, &dst.Spec, &restored.Spec)
 
 	dst.Spec.PodExtensions = restored.Spec.PodExtensions
+	dst.Status.TrustRoot = restored.Status.TrustRoot
 	return nil
 }
 
-// restoreBindingRef restores bindings[0].Ref from restored[0].Ref when bindings[0]
-// has no explicit URL. v1alpha1 has no ref concept at all, so Ref information only
-// survives via the conversion-data annotation.
-func restoreBindingRef(bindings, restored []rhtasv1.TrustRootBinding) {
-	if len(bindings) == 0 || len(restored) == 0 {
-		return
+func restoreTufBindings(src *TufSpec, dst, restored *rhtasv1.TufSpec) {
+	// The CRD fills an omitted list with these four bare keys. On a round-trip,
+	// use the saved bindings to resolve the ambiguity when the list matches.
+	defaultKeys := slices.Equal(src.Keys, []TufKey{
+		{Name: rhtasv1.TufKeyRekor},
+		{Name: rhtasv1.TufKeyCTFE},
+		{Name: rhtasv1.TufKeyFulcio},
+		{Name: rhtasv1.TufKeyTSA},
+	})
+	defaultCtlog := src.Ctlog.Address == "" && src.Ctlog.Port == nil &&
+		(src.Ctlog.Prefix == "" || src.Ctlog.Prefix == v1alpha1Prefix)
+	dst.Rekor = restoreBindings(dst.Rekor, restored.Rekor, rhtasv1.TufKeyRekor, defaultKeys && src.Rekor == (RekorService{}), restoreBinding)
+	dst.Ctlog = restoreBindings(dst.Ctlog, restored.Ctlog, rhtasv1.TufKeyCTFE, defaultKeys && defaultCtlog, restoreCtlogBinding)
+	dst.Fulcio = restoreBindings(dst.Fulcio, restored.Fulcio, rhtasv1.TufKeyFulcio, defaultKeys && src.Fulcio == (FulcioService{}), restoreBindingWithOIDC)
+	dst.Tsa = restoreBindings(dst.Tsa, restored.Tsa, rhtasv1.TufKeyTSA, defaultKeys && src.Tsa == (TsaService{}), restoreBinding)
+}
+
+// restoreBindings merges the single v1alpha1 slot for a component into the saved bindings.
+// It preserves the order of saved bindings. An omitted legacy key removes its binding,
+// and an explicit new key is appended.
+func restoreBindings[B interface{ GetName() string }](legacy, saved []B, legacyName string, dropDefault bool, restore func(B, B) B) []B {
+	var out []B
+	matched := false
+	for _, binding := range saved {
+		if binding.GetName() != legacyName {
+			out = append(out, binding)
+			continue
+		}
+		if len(legacy) > 0 {
+			out = append(out, restore(legacy[0], binding))
+			matched = true
+		}
 	}
-	if bindings[0].URL == "" {
-		bindings[0].Ref = restored[0].Ref
+	if !matched && !dropDefault {
+		out = append(out, legacy...)
 	}
+	return out
+}
+
+func restoreBinding(spoke, restored rhtasv1.TrustRootBinding) rhtasv1.TrustRootBinding {
+	if spoke.URL == "" && spoke.SecretRef == nil {
+		spoke.Ref = restored.Ref
+	}
+	spoke.ValidFor = restored.ValidFor.DeepCopy()
+	return spoke
+}
+
+func restoreCtlogBinding(spoke, restored rhtasv1.TrustRootBinding) rhtasv1.TrustRootBinding {
+	// The v1alpha1 prefix default can produce a URL without a CTlog endpoint.
+	if restored.URL == "" && spoke.URL == "///"+v1alpha1Prefix {
+		spoke.URL = ""
+	}
+	return restoreBinding(spoke, restored)
+}
+
+func restoreBindingWithOIDC(spoke, restored rhtasv1.TrustRootBindingWithOIDC) rhtasv1.TrustRootBindingWithOIDC {
+	spoke.TrustRootBinding = restoreBinding(spoke.TrustRootBinding, restored.TrustRootBinding)
+	if len(spoke.OIDCIssuers) == 0 {
+		spoke.OIDCIssuers = restored.OIDCIssuers
+	}
+	return spoke
 }
 
 func (dst *Tuf) ConvertFrom(srcRaw conversion.Hub) error {
@@ -96,35 +132,54 @@ func Convert_v1alpha1_TufSpec_To_v1_TufSpec(in *TufSpec, out *rhtasv1.TufSpec, s
 		secretRefs[key.Name] = convertSecretKeySelectorTo(key.SecretRef)
 	}
 
-	rekorURL, err := buildURL(in.Rekor.Address, in.Rekor.Port, "")
-	if err != nil {
-		return err
+	if ref, ok := secretRefs[rhtasv1.TufKeyRekor]; ok {
+		rekorURL, err := buildURL(in.Rekor.Address, in.Rekor.Port, "")
+		if err != nil {
+			return err
+		}
+		out.Rekor = []rhtasv1.TrustRootBinding{{
+			ServiceReference: rhtasv1.ServiceReference{URL: rekorURL},
+			SecretRef:        ref,
+			TargetName:       rhtasv1.TufKeyRekor,
+		}}
 	}
-	out.Rekor = []rhtasv1.TrustRootBinding{{ServiceReference: rhtasv1.ServiceReference{URL: rekorURL}, SecretRef: secretRefs[rhtasv1.TufKeyRekor]}}
 
-	ctlogURL, err := buildURL(in.Ctlog.Address, in.Ctlog.Port, in.Ctlog.Prefix)
-	if err != nil {
-		return err
+	if ref, ok := secretRefs[rhtasv1.TufKeyCTFE]; ok {
+		ctlogURL, err := buildURL(in.Ctlog.Address, in.Ctlog.Port, in.Ctlog.Prefix)
+		if err != nil {
+			return err
+		}
+		out.Ctlog = []rhtasv1.TrustRootBinding{{
+			ServiceReference: rhtasv1.ServiceReference{URL: ctlogURL},
+			SecretRef:        ref,
+			TargetName:       rhtasv1.TufKeyCTFE,
+		}}
 	}
-	out.Ctlog = []rhtasv1.TrustRootBinding{{ServiceReference: rhtasv1.ServiceReference{URL: ctlogURL}, SecretRef: secretRefs[rhtasv1.TufKeyCTFE]}}
 
-	fulcioURL, err := buildURL(in.Fulcio.Address, in.Fulcio.Port, "")
-	if err != nil {
-		return err
+	if ref, ok := secretRefs[rhtasv1.TufKeyFulcio]; ok {
+		fulcioURL, err := buildURL(in.Fulcio.Address, in.Fulcio.Port, "")
+		if err != nil {
+			return err
+		}
+		out.Fulcio = []rhtasv1.TrustRootBindingWithOIDC{{
+			TrustRootBinding: rhtasv1.TrustRootBinding{
+				ServiceReference: rhtasv1.ServiceReference{URL: fulcioURL},
+				SecretRef:        ref,
+				TargetName:       rhtasv1.TufKeyFulcio,
+			},
+		}}
 	}
-	out.Fulcio = []rhtasv1.TrustRootBindingWithOIDC{{TrustRootBinding: rhtasv1.TrustRootBinding{ServiceReference: rhtasv1.ServiceReference{URL: fulcioURL}, SecretRef: secretRefs[rhtasv1.TufKeyFulcio]}}}
 
-	// TSA is only included in the trust root if tsa.certchain.pem appears in Keys at
-	// all. A hand-authored v1alpha1 Tuf CR that dropped it from Keys is how
-	// "excluded" is expressed in v1alpha1 terms.
-	if tsaSecretRef, tsaConfigured := secretRefs[rhtasv1.TufKeyTSA]; tsaConfigured {
+	if ref, ok := secretRefs[rhtasv1.TufKeyTSA]; ok {
 		tsaURL, err := buildURL(in.Tsa.Address, in.Tsa.Port, "")
 		if err != nil {
 			return err
 		}
-		out.Tsa = &[]rhtasv1.TrustRootBinding{{ServiceReference: rhtasv1.ServiceReference{URL: tsaURL}, SecretRef: tsaSecretRef}}
-	} else {
-		out.Tsa = nil
+		out.Tsa = []rhtasv1.TrustRootBinding{{
+			ServiceReference: rhtasv1.ServiceReference{URL: tsaURL},
+			SecretRef:        ref,
+			TargetName:       rhtasv1.TufKeyTSA,
+		}}
 	}
 
 	return nil
@@ -140,18 +195,18 @@ func Convert_v1_TufSpec_To_v1alpha1_TufSpec(in *rhtasv1.TufSpec, out *TufSpec, s
 
 	keys := make([]TufKey, 0, 4)
 
-	if len(in.Rekor) > 0 {
-		if err := serviceReferenceToAddressPort(&in.Rekor[0].ServiceReference, &out.Rekor.Address, &out.Rekor.Port); err != nil {
+	// v1alpha1 has a single slot per component. Populate it only from the
+	// legacy-named binding; differently named keys stay annotation-only.
+	if i := slices.IndexFunc(in.Rekor, func(b rhtasv1.TrustRootBinding) bool { return b.TargetName == rhtasv1.TufKeyRekor }); i >= 0 {
+		if err := serviceReferenceToAddressPort(&in.Rekor[i].ServiceReference, &out.Rekor.Address, &out.Rekor.Port); err != nil {
 			return err
 		}
-		keys = append(keys, TufKey{Name: rhtasv1.TufKeyRekor, SecretRef: convertSecretKeySelectorFrom(in.Rekor[0].SecretRef)})
-	} else {
-		keys = append(keys, TufKey{Name: rhtasv1.TufKeyRekor})
+		keys = append(keys, TufKey{Name: rhtasv1.TufKeyRekor, SecretRef: convertSecretKeySelectorFrom(in.Rekor[i].SecretRef)})
 	}
 
-	if len(in.Ctlog) > 0 {
-		if in.Ctlog[0].URL != "" {
-			base, prefix, err := splitURLPath(in.Ctlog[0].URL)
+	if i := slices.IndexFunc(in.Ctlog, func(b rhtasv1.TrustRootBinding) bool { return b.TargetName == rhtasv1.TufKeyCTFE }); i >= 0 {
+		if in.Ctlog[i].URL != "" {
+			base, prefix, err := splitURLPath(in.Ctlog[i].URL)
 			if err != nil {
 				return err
 			}
@@ -163,28 +218,22 @@ func Convert_v1_TufSpec_To_v1alpha1_TufSpec(in *rhtasv1.TufSpec, out *TufSpec, s
 				return err
 			}
 		}
-		keys = append(keys, TufKey{Name: rhtasv1.TufKeyCTFE, SecretRef: convertSecretKeySelectorFrom(in.Ctlog[0].SecretRef)})
-	} else {
-		keys = append(keys, TufKey{Name: rhtasv1.TufKeyCTFE})
+		keys = append(keys, TufKey{Name: rhtasv1.TufKeyCTFE, SecretRef: convertSecretKeySelectorFrom(in.Ctlog[i].SecretRef)})
 	}
 
-	if len(in.Fulcio) > 0 {
-		if err := serviceReferenceToAddressPort(&in.Fulcio[0].ServiceReference, &out.Fulcio.Address, &out.Fulcio.Port); err != nil {
+	if i := slices.IndexFunc(in.Fulcio, func(b rhtasv1.TrustRootBindingWithOIDC) bool { return b.TargetName == rhtasv1.TufKeyFulcio }); i >= 0 {
+		if err := serviceReferenceToAddressPort(&in.Fulcio[i].ServiceReference, &out.Fulcio.Address, &out.Fulcio.Port); err != nil {
 			return err
 		}
-		keys = append(keys, TufKey{Name: rhtasv1.TufKeyFulcio, SecretRef: convertSecretKeySelectorFrom(in.Fulcio[0].SecretRef)})
-	} else {
-		keys = append(keys, TufKey{Name: rhtasv1.TufKeyFulcio})
+		keys = append(keys, TufKey{Name: rhtasv1.TufKeyFulcio, SecretRef: convertSecretKeySelectorFrom(in.Fulcio[i].SecretRef)})
 	}
 
-	if in.Tsa != nil && len(*in.Tsa) > 0 {
-		tsa := (*in.Tsa)[0]
-		if err := serviceReferenceToAddressPort(&tsa.ServiceReference, &out.Tsa.Address, &out.Tsa.Port); err != nil {
+	if i := slices.IndexFunc(in.Tsa, func(b rhtasv1.TrustRootBinding) bool { return b.TargetName == rhtasv1.TufKeyTSA }); i >= 0 {
+		if err := serviceReferenceToAddressPort(&in.Tsa[i].ServiceReference, &out.Tsa.Address, &out.Tsa.Port); err != nil {
 			return err
 		}
-		keys = append(keys, TufKey{Name: rhtasv1.TufKeyTSA, SecretRef: convertSecretKeySelectorFrom(tsa.SecretRef)})
+		keys = append(keys, TufKey{Name: rhtasv1.TufKeyTSA, SecretRef: convertSecretKeySelectorFrom(in.Tsa[i].SecretRef)})
 	}
-	// else: TSA excluded
 
 	out.Keys = keys
 	return nil

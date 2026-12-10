@@ -150,7 +150,7 @@ func createInstance(name, ns string) *rhtasv1.Tuf {
 					},
 				},
 			},
-			Tsa: &[]rhtasv1.TrustRootBinding{
+			Tsa: []rhtasv1.TrustRootBinding{
 				{
 					ServiceReference: rhtasv1.ServiceReference{URL: "http://tsa.fakeserver.com"},
 					SecretRef: &rhtasv1.SecretKeySelector{
