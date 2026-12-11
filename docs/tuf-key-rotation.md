@@ -22,6 +22,12 @@ The old target must be retained in the TUF repository and have a distinct
 filename from the new target. This allows clients verifying older artifacts to
 continue using the old trust material.
 
+## Pausing scheduled metadata refresh
+
+Set `spec.suspend: true` on a TUF refresh CronJob to pause new scheduled checks
+for that role. The operator preserves this setting when it reconciles the
+CronJob. Set `spec.suspend: false` to resume checks.
+
 ## Prepare a local working copy
 
 Set the namespace, TUF pod name, and working directory. The TUF pod name can be

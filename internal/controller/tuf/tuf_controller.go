@@ -18,6 +18,7 @@ package tuf
 
 import (
 	"context"
+	"errors"
 
 	olpredicate "github.com/operator-framework/operator-lib/predicate"
 	rhtasv1 "github.com/securesign/operator/api/v1"
@@ -34,6 +35,7 @@ import (
 	fipsutil "github.com/securesign/operator/internal/utils/fips"
 	"github.com/securesign/operator/internal/utils/kubernetes"
 	v1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	v12 "k8s.io/api/core/v1"
 	v13 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -51,15 +53,17 @@ const DebugLevel int = 1
 // tufReconciler reconciles a Tuf object
 type tufReconciler struct {
 	client.Client
-	scheme   *runtime.Scheme
-	recorder events.EventRecorder
+	apiReader client.Reader
+	scheme    *runtime.Scheme
+	recorder  events.EventRecorder
 }
 
 func NewReconciler(c client.Client, scheme *runtime.Scheme, recorder events.EventRecorder) controller.Controller {
 	return &tufReconciler{
-		Client:   kubernetes.WithFieldManager(c, kubernetes.FieldManager+"/tuf-controller"),
-		scheme:   scheme,
-		recorder: recorder,
+		Client:    kubernetes.WithFieldManager(c, kubernetes.FieldManager+"/tuf-controller"),
+		apiReader: c,
+		scheme:    scheme,
+		recorder:  recorder,
 	}
 }
 
@@ -108,13 +112,20 @@ func (r *tufReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		conditions = append(conditions, constants.RepositoryCondition)
 		return fipsutil.AppendFIPSCondition(conditions)
 	}
+	refreshCleanup := actions.NewRefreshCronJobsCleanupAction(r.apiReader)
+	refresh := actions.NewRefreshCronJobsAction(r.apiReader)
+	fipsGate := actions.NewFIPSValidationAction()
+	tlsGate := tlsadherence.NewAction[*rhtasv1.Tuf]("tuf", tlsadherence.CanHonourClusterTLSProfile[*rhtasv1.Tuf])
 	acs := []action.Action[*rhtasv1.Tuf]{
+		// Finish any refresh cleanup before init or migration can use the PVC.
+		refreshCleanup,
 		transitions.NewToPendingPhaseAction[*rhtasv1.Tuf](),
 		transitions.NewEnsureConditionsAction[*rhtasv1.Tuf](conditionSupplier),
 
 		actions.NewResolveKeysAction(),
-		actions.NewFIPSValidationAction(),
-		tlsadherence.NewAction[*rhtasv1.Tuf]("tuf", tlsadherence.CanHonourClusterTLSProfile[*rhtasv1.Tuf]),
+		fipsGate,
+		tlsGate,
+		refresh,
 		transitions.NewToCreatePhaseAction[*rhtasv1.Tuf](),
 		actions.NewRBACInitJobAction(),
 		actions.NewRBACAction(),
@@ -135,6 +146,7 @@ func (r *tufReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		transitions.NewToReadyPhaseAction[*rhtasv1.Tuf](),
 	}
 
+	var refreshErr error
 	for _, a := range acs {
 		a.InjectClient(r.Client)
 		a.InjectLogger(rlog.WithName(a.Name()))
@@ -144,15 +156,28 @@ func (r *tufReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 			rlog.V(2).Info("Executing " + a.Name())
 			result := a.Handle(ctx, target)
 			if result != nil {
-				return result.Result, result.Err
+				if (a == fipsGate || a == tlsGate) && errors.Is(result.Err, reconcile.TerminalError(nil)) {
+					// The gate has reported its failure. Retry any incomplete refresh cleanup.
+					if cleanup := refreshCleanup.DeleteAll(ctx, target); cleanup != nil {
+						return cleanup.Result, cleanup.Err
+					}
+				}
+				if result.Err != nil && (a == refresh || (a == refreshCleanup && actions.CanRefreshMetadata(target))) {
+					// Refresh errors should leave the repository-serving actions runnable.
+					refreshErr = result.Err
+					continue
+				}
+				return result.Result, errors.Join(result.Err, refreshErr)
 			}
 		}
 	}
-	return reconcile.Result{}, nil
+	return reconcile.Result{}, refreshErr
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *tufReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	// Confirm refresh workload deletion without waiting for the cache.
+	r.apiReader = mgr.GetAPIReader()
 	var (
 		err error
 	)
@@ -169,5 +194,6 @@ func (r *tufReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&v1.Deployment{}).
 		Owns(&v12.Service{}).
 		Owns(&v13.Ingress{}).
+		Owns(&batchv1.CronJob{}).
 		Complete(r)
 }
