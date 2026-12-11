@@ -6,9 +6,11 @@ import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 // named component resources in the grant's namespace.
 // +kubebuilder:object:root=true
 type ServiceReferenceGrant struct {
-	metav1.TypeMeta   `json:",inline"`
+	metav1.TypeMeta `json:",inline"`
+	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
+	// +required
 	Spec ServiceReferenceGrantSpec `json:"spec"`
 }
 
@@ -22,6 +24,7 @@ type ServiceReferenceGrantSpec struct {
 	// +kubebuilder:validation:items:MaxLength=63
 	// +kubebuilder:validation:items:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
 	// +listType=set
+	// +required
 	FromNamespaces []string `json:"fromNamespaces"`
 
 	// To lists exact component resources in this grant's namespace.
@@ -29,6 +32,7 @@ type ServiceReferenceGrantSpec struct {
 	// +listType=map
 	// +listMapKey=kind
 	// +listMapKey=name
+	// +required
 	To []ServiceReferenceGrantTarget `json:"to"`
 }
 
@@ -37,11 +41,13 @@ type ServiceReferenceGrantSpec struct {
 type ServiceReferenceGrantTarget struct {
 	// Kind is the RHTAS component kind.
 	// +kubebuilder:validation:Enum=Console;CTlog;Fulcio;Rekor;TimestampAuthority;Trillian;Tuf
+	// +required
 	Kind string `json:"kind"`
 
 	// Name is the exact name of the target resource.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
+	// +required
 	Name string `json:"name"`
 }
 
@@ -49,5 +55,6 @@ type ServiceReferenceGrantTarget struct {
 type ServiceReferenceGrantList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
-	Items           []ServiceReferenceGrant `json:"items"`
+	// +required
+	Items []ServiceReferenceGrant `json:"items"`
 }
