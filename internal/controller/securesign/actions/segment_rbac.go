@@ -6,6 +6,8 @@ import (
 
 	rhtasv1 "github.com/securesign/operator/api/v1"
 	"github.com/securesign/operator/internal/action"
+	"github.com/securesign/operator/internal/constants"
+	"github.com/securesign/operator/internal/labels"
 	"github.com/securesign/operator/internal/state"
 	v1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -96,8 +98,22 @@ func (i rbacAction) Handle(ctx context.Context, instance *rhtasv1.Securesign) *a
 	return i.Continue()
 }
 
+// cleanupResource deletes the legacy segment backup object only if it carries the
+// labels the operator set when creating it for this namespace, so objects with a
+// colliding name that the operator does not own are left untouched.
 func (i rbacAction) cleanupResource(ctx context.Context, instance *rhtasv1.Securesign, object client.Object) *action.Result {
-	if err := client.IgnoreNotFound(i.Client.Delete(ctx, object)); err != nil {
+	opts := []client.DeleteAllOfOption{
+		client.MatchingFields{"metadata.name": object.GetName()},
+		client.MatchingLabels{
+			labels.LabelAppPartOf:    constants.AppName,
+			labels.LabelAppComponent: SegmentBackupJobName,
+			labels.LabelAppNamespace: instance.Namespace,
+		},
+	}
+	if ns := object.GetNamespace(); ns != "" {
+		opts = append(opts, client.InNamespace(ns))
+	}
+	if err := i.Client.DeleteAllOf(ctx, object, opts...); err != nil {
 		return i.Error(ctx, err, instance,
 			metav1.Condition{
 				Type:    MetricsCondition,
