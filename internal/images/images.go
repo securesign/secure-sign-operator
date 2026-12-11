@@ -25,7 +25,8 @@ const (
 	RekorMonitor  Image = "RELATED_IMAGE_REKOR_MONITOR"
 	BackfillRedis Image = "RELATED_IMAGE_BACKFILL_REDIS"
 
-	Tuf Image = "RELATED_IMAGE_TUF"
+	Tuf               Image = "RELATED_IMAGE_TUF"
+	TufExpiryExporter Image = "RELATED_IMAGE_TUF_EXPIRY_EXPORTER"
 
 	CTLog Image = "RELATED_IMAGE_CTLOG"
 

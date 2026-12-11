@@ -80,6 +80,7 @@ import (
 	"github.com/securesign/operator/internal/controller/trillian"
 	"github.com/securesign/operator/internal/controller/tsa"
 	"github.com/securesign/operator/internal/controller/tuf"
+	"github.com/securesign/operator/internal/controller/tuf/expiry"
 	//+kubebuilder:scaffold:imports
 )
 
@@ -100,6 +101,14 @@ func init() {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == expiry.Command {
+		if err := expiry.Run(os.Args[2:]); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// Create a cancellable context from the signal handler. The TLS profile watcher
 	// uses cancel() to trigger a graceful restart when the cluster policy changes.
 	ctx, cancel := context.WithCancel(ctrl.SetupSignalHandler())
@@ -158,6 +167,8 @@ func main() {
 
 	klog.InitFlags(flag.CommandLine)
 	flag.Parse()
+	// OpenShift supplies the existing operator image to the exporter through the environment.
+	images.Registry.Set(images.TufExpiryExporter, os.Getenv(string(images.TufExpiryExporter)))
 
 	ctrl.SetLogger(klog.NewKlogr())
 

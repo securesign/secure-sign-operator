@@ -11,6 +11,7 @@ import (
 	"github.com/securesign/operator/internal/annotations"
 	"github.com/securesign/operator/internal/config"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8sLabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -134,17 +135,18 @@ func Create(ctx context.Context, cli client.Client, configuration runtime.ApplyC
 	return obj, nil
 }
 
-// migrateLegacyManagedFields converts the stale LegacyFieldManager Update-operation
-// ownership on an existing object into our Apply manager (FieldManager), so that a
-// subsequent server-side apply can prune fields the operator no longer declares.
-// It is idempotent: csaupgrade returns an empty patch once there is nothing left to
-// convert, making this a cheap no-op on every later reconcile.
-func migrateLegacyManagedFields(ctx context.Context, cli client.Client, live client.Object) error {
+// migrateApplyManagedFields transfers the operator's Update ownership to its Apply
+// manager so it can also prune fields it stops declaring.
+func migrateApplyManagedFields(ctx context.Context, cli client.Client, live client.Object, includeCreateManager bool) error {
 	withManager, ok := cli.(*ManagedClient)
 	if !ok {
 		return fmt.Errorf("client manager cannot be found for %T", cli)
 	}
-	patch, err := csaupgrade.UpgradeManagedFieldsPatch(live, sets.New(LegacyFieldManager), withManager.manager)
+	updaters := sets.New(LegacyFieldManager)
+	if includeCreateManager {
+		updaters.Insert(withManager.manager)
+	}
+	patch, err := csaupgrade.UpgradeManagedFieldsPatch(live, updaters, withManager.manager)
 	if err != nil {
 		return fmt.Errorf("computing managed-fields upgrade patch: %w", err)
 	}
@@ -177,7 +179,7 @@ func Apply(ctx context.Context, cli client.Client, obj runtime.ApplyConfiguratio
 				return false, nil
 			}
 		}
-		if err := migrateLegacyManagedFields(ctx, cli, live); err != nil {
+		if err := migrateApplyManagedFields(ctx, cli, live, false); err != nil {
 			return false, err
 		}
 		resourceVersion = live.GetResourceVersion()
@@ -201,6 +203,41 @@ func Apply(ctx context.Context, cli client.Client, obj runtime.ApplyConfiguratio
 	}
 
 	return appliedVersion != resourceVersion, nil
+}
+
+// ApplyOwned creates a named object or updates one controlled by owner. Pass an
+// uncached reader so caller-created objects are visible even without operator labels.
+func ApplyOwned(ctx context.Context, cli client.Client, reader client.Reader, owner, live client.Object, desired runtime.ApplyConfiguration) error {
+	key := client.ObjectKeyFromObject(live)
+	if err := reader.Get(ctx, key, live); err != nil {
+		if apiErrors.IsNotFound(err) {
+			// A concurrent create yields AlreadyExists, so it cannot lead to adoption.
+			_, err := Create(ctx, cli, desired)
+			return err
+		}
+		return err
+	}
+
+	if !metav1.IsControlledBy(live, owner) {
+		return fmt.Errorf("%s already exists without the expected controller owner", key)
+	}
+	if paused, _ := strconv.ParseBool(live.GetAnnotations()[annotations.PausedReconciliation]); paused {
+		return nil
+	}
+	if err := migrateApplyManagedFields(ctx, cli, live, true); err != nil {
+		return err
+	}
+
+	fields, err := runtime.DefaultUnstructuredConverter.ToUnstructured(desired)
+	if err != nil {
+		return fmt.Errorf("convert apply configuration: %w", err)
+	}
+	object := &unstructured.Unstructured{Object: fields}
+	// Tie the apply to the checked object and version. The UID also prevents
+	// server-side apply from recreating an object deleted after the read.
+	object.SetUID(live.GetUID())
+	object.SetResourceVersion(live.GetResourceVersion())
+	return cli.Apply(ctx, client.ApplyConfigurationFromUnstructured(object), client.ForceOwnership)
 }
 
 func CreateOrUpdate[T client.Object](ctx context.Context, cli client.Client, obj T, fn ...func(object T) error) (result controllerutil.OperationResult, err error) {

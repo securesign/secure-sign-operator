@@ -39,6 +39,11 @@ patches:
     name: operator-controller-manager
   patch: |
     - op: add
+      path: /spec/template/spec/containers/0/env/-
+      value:
+        name: RELATED_IMAGE_TUF_EXPIRY_EXPORTER
+        value: ""
+    - op: add
       path: /spec/template/spec/containers/0/args/-
       value: "--metrics-tls-cert-dir=/var/run/tls/metrics/"
     - op: add
@@ -54,3 +59,16 @@ patches:
         secret:
           secretName: rhtas-operator-metrics-cert
           defaultMode: 420
+
+# The exporter runs another command in the same image as the manager.
+replacements:
+- source:
+    kind: Deployment
+    name: operator-controller-manager
+    fieldPath: spec.template.spec.containers.[name=manager].image
+  targets:
+  - select:
+      kind: Deployment
+      name: operator-controller-manager
+    fieldPaths:
+    - spec.template.spec.containers.[name=manager].env.[name=RELATED_IMAGE_TUF_EXPIRY_EXPORTER].value
