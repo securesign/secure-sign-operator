@@ -1741,6 +1741,46 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              monitoring:
+                description: Expiration monitoring for the published repository.
+                properties:
+                  expirationWarning:
+                    default: 720h
+                    description: |-
+                      How long before a deadline the expiration warning becomes eligible to fire.
+                      The critical alert becomes eligible at the deadline. The warning and
+                      critical alerts each have a five-minute hold.
+                      Shorten this when a role is refreshed more often than the default window.
+                    type: string
+                    x-kubernetes-validations:
+                    - message: Warning window must be at least 1 hour
+                      rule: duration(self) >= duration('1h')
+                  metrics:
+                    description: |-
+                      Expiration metrics endpoint configuration.
+                      Controls whether the operator runs the read-only expiration exporter
+                      alongside the repository and exposes its internal metrics Service.
+                    properties:
+                      enabled:
+                        default: true
+                        description: Run the expiration exporter and expose its metrics
+                          Service. Defaults to true.
+                        type: boolean
+                    type: object
+                  serviceMonitor:
+                    description: |-
+                      Prometheus ServiceMonitor configuration.
+                      Controls whether the operator creates the ServiceMonitor and the
+                      expiration PrometheusRule. Ignored when metrics are disabled, because
+                      there is then nothing to scrape.
+                    properties:
+                      enabled:
+                        default: true
+                        description: Create the ServiceMonitor and the expiration
+                          PrometheusRule. Defaults to true.
+                        type: boolean
+                    type: object
+                type: object
               port:
                 format: int32
                 maximum: 65535

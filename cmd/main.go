@@ -80,6 +80,7 @@ import (
 	"github.com/securesign/operator/internal/controller/trillian"
 	"github.com/securesign/operator/internal/controller/tsa"
 	"github.com/securesign/operator/internal/controller/tuf"
+	"github.com/securesign/operator/internal/controller/tuf/expiry"
 	//+kubebuilder:scaffold:imports
 )
 
@@ -100,6 +101,14 @@ func init() {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == expiry.Command {
+		if err := expiry.Run(os.Args[2:]); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// Create a cancellable context from the signal handler. The TLS profile watcher
 	// uses cancel() to trigger a graceful restart when the cluster policy changes.
 	ctx, cancel := context.WithCancel(ctrl.SetupSignalHandler())
@@ -113,6 +122,7 @@ func main() {
 		secureMetrics        bool
 		enableHTTP2          bool
 		metricsCertDir       string
+		tufExpiryImage       string
 	)
 
 	flag.StringVar(&pprofAddr, "pprof-address", "", "The address to expose the pprof server. Default is empty string which disables the pprof server.")
@@ -148,6 +158,8 @@ func main() {
 	utils.RelatedImageFlag("rekor-server-image", images.RekorServer, "The image used for rekor server.")
 	utils.RelatedImageFlag("backfill-redis-image", images.BackfillRedis, "The image used for backfill redis.")
 	utils.RelatedImageFlag("tuf-image", images.Tuf, "The image used for TUF.")
+	utils.StringFlagOrEnv(&tufExpiryImage, "tuf-expiry-exporter-image", string(images.TufExpiryExporter), "",
+		"The operator image used to run the TUF expiration exporter on OpenShift.")
 	utils.RelatedImageFlag("ctlog-image", images.CTLog, "The image used for ctlog.")
 	utils.RelatedImageFlag("http-server-image", images.HttpServer, "The image used to serve our cli binary's.")
 	utils.RelatedImageFlag("timestamp-authority-image", images.TimestampAuthority, "The image used for Timestamp Authority")
@@ -158,6 +170,7 @@ func main() {
 
 	klog.InitFlags(flag.CommandLine)
 	flag.Parse()
+	images.Registry.Set(images.TufExpiryExporter, tufExpiryImage)
 
 	ctrl.SetLogger(klog.NewKlogr())
 

@@ -7,6 +7,7 @@ import (
 
 	ctlogUtils "github.com/securesign/operator/internal/controller/ctlog/utils"
 	"github.com/securesign/operator/internal/controller/tuf/constants"
+	"github.com/securesign/operator/internal/controller/tuf/expiry"
 	"github.com/securesign/operator/internal/labels"
 	testSupportKubernetes "github.com/securesign/operator/test/e2e/support/kubernetes"
 	"github.com/securesign/operator/test/e2e/support/postgresql"
@@ -30,8 +31,13 @@ import (
 	rhtasv1 "github.com/securesign/operator/api/v1"
 	"github.com/securesign/operator/test/e2e/support"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/config"
 )
 
 var _ = Describe("Securesign install with certificate generation", Ordered, func() {
@@ -250,6 +256,45 @@ var _ = Describe("Securesign install with certificate generation", Ordered, func
 			tuf := tuf.Get(ctx, cli, namespace.Name, s.Name)
 			Expect(tuf.Spec.RootKeySecretRef).NotTo(BeNil())
 			Expect(cli.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: tuf.Spec.RootKeySecretRef.Name}, &v1.Secret{})).To(Succeed())
+		})
+
+		It("publishes TUF expiration metrics and alert rules on OpenShift", func(ctx SpecContext) {
+			if !testSupportKubernetes.IsRemoteClusterOpenshift() {
+				Skip("TUF expiration alerting is installed by the OpenShift manifests")
+			}
+			monitoring := schema.GroupVersion{Group: "monitoring.coreos.com", Version: "v1"}
+			key := client.ObjectKey{Namespace: namespace.Name, Name: constants.ExpiryMetricsName}
+			for _, kind := range []string{"ServiceMonitor", "PrometheusRule"} {
+				_, err := cli.RESTMapper().RESTMapping(schema.GroupKind{Group: monitoring.Group, Kind: kind}, monitoring.Version)
+				if meta.IsNoMatchError(err) {
+					Skip(kind + " monitoring API is unavailable")
+				}
+				Expect(err).NotTo(HaveOccurred())
+				Eventually(func(g Gomega) {
+					resource := &unstructured.Unstructured{}
+					resource.SetGroupVersionKind(monitoring.WithKind(kind))
+					g.Expect(cli.Get(ctx, key, resource)).To(Succeed())
+					g.Expect(resource.GetOwnerReferences()).To(ContainElement(HaveField("Name", s.Name)))
+				}).Should(Succeed())
+			}
+
+			restConfig, err := config.GetConfig()
+			Expect(err).NotTo(HaveOccurred())
+			api, err := kubernetes.NewForConfig(restConfig)
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				body, err := api.CoreV1().Services(namespace.Name).
+					ProxyGet("http", constants.ExpiryMetricsName, constants.ExpiryMetricsPortName, "/metrics", nil).
+					DoRaw(ctx)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(string(body)).To(ContainSubstring(expiry.CollectionMetric + `{rhtas_instance="` + s.Name + `"} 1`))
+				for _, role := range []string{"root", "targets", "snapshot", "timestamp"} {
+					g.Expect(string(body)).To(ContainSubstring(`role="` + role + `"`))
+				}
+				for _, component := range []string{"fulcio", "tsa"} {
+					g.Expect(string(body)).To(ContainSubstring(`component="` + component + `",kind="certificate"`))
+				}
+			}).Should(Succeed())
 		})
 
 		It("All other components are running", func(ctx SpecContext) {

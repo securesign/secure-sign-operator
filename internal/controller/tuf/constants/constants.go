@@ -13,6 +13,10 @@ const (
 	VolumeName          = "repository"
 	RepositoryCondition = "repository"
 
+	ExpiryMetricsName     = "tuf-expiry-metrics"
+	ExpiryMetricsPort     = 9090
+	ExpiryMetricsPortName = "metrics"
+
 	RepositoryVersionAnnotation = "rhtas.redhat.com/tuf-version"
 	TufVersionV1                = "v1"
 	OperatorName                = "rhtas.redhat.com"

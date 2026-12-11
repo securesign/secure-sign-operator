@@ -18,6 +18,7 @@ package tuf
 
 import (
 	"context"
+	"time"
 
 	olpredicate "github.com/operator-framework/operator-lib/predicate"
 	rhtasv1 "github.com/securesign/operator/api/v1"
@@ -48,11 +49,16 @@ import (
 
 const DebugLevel int = 1
 
+const expiryMonitoringRetryDelay = 30 * time.Second
+
 // tufReconciler reconciles a Tuf object
 type tufReconciler struct {
 	client.Client
 	scheme   *runtime.Scheme
 	recorder events.EventRecorder
+	// monitoringWatched records whether SetupWithManager could watch the
+	// monitoring.coreos.com types. When it could not, the controller polls.
+	monitoringWatched bool
 }
 
 func NewReconciler(c client.Client, scheme *runtime.Scheme, recorder events.EventRecorder) controller.Controller {
@@ -108,6 +114,7 @@ func (r *tufReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		conditions = append(conditions, constants.RepositoryCondition)
 		return fipsutil.AppendFIPSCondition(conditions)
 	}
+	expiryMonitoring := actions.NewExpiryMonitoringAction()
 	acs := []action.Action[*rhtasv1.Tuf]{
 		transitions.NewToPendingPhaseAction[*rhtasv1.Tuf](),
 		transitions.NewEnsureConditionsAction[*rhtasv1.Tuf](conditionSupplier),
@@ -122,6 +129,7 @@ func (r *tufReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		actions.NewInitJobAction(),
 		actions.NewDeployAction(),
 		actions.NewServiceAction(),
+		expiryMonitoring,
 		actions.NewIngressAction(),
 		actions.NewStatusUrlAction(),
 
@@ -144,11 +152,39 @@ func (r *tufReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 			rlog.V(2).Info("Executing " + a.Name())
 			result := a.Handle(ctx, target)
 			if result != nil {
+				if expiryMonitoring.NeedsRetry() {
+					return retryExpiryMonitoring(result)
+				}
 				return result.Result, result.Err
 			}
 		}
 	}
+	if expiryMonitoring.NeedsRetry() {
+		return retryExpiryMonitoring(nil)
+	}
+	if actions.ExpiryMonitoringAvailable() && target.ExpiryAlertingEnabled() {
+		if !r.monitoringWatched {
+			// The Prometheus Operator CRDs were absent when the manager started, so
+			// nothing notifies us. Poll to pick up a later install and to restore
+			// deleted monitoring resources.
+			return reconcile.Result{RequeueAfter: 10 * time.Minute}, nil
+		}
+		// Recheck periodically in case a watch event was missed.
+		return reconcile.Result{RequeueAfter: time.Hour}, nil
+	}
 	return reconcile.Result{}, nil
+}
+
+func retryExpiryMonitoring(result *action.Result) (reconcile.Result, error) {
+	if result == nil {
+		return reconcile.Result{RequeueAfter: expiryMonitoringRetryDelay}, nil
+	}
+	next := result.Result
+	// Preserve serving errors and any earlier retry requested by a serving action.
+	if result.Err == nil && (!action.IsRequeue(result) || next.RequeueAfter > expiryMonitoringRetryDelay) {
+		next.RequeueAfter = expiryMonitoringRetryDelay
+	}
+	return next, result.Err
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -163,11 +199,23 @@ func (r *tufReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return err
 	}
 
-	return ctrl.NewControllerManagedBy(mgr).
+	controllerBuilder := ctrl.NewControllerManagedBy(mgr).
 		WithEventFilter(pause).
 		For(&rhtasv1.Tuf{}, builder.WithPredicates(predicate.ConfigurationChangedOnFailurePredicate[*rhtasv1.Tuf]())).
 		Owns(&v1.Deployment{}).
 		Owns(&v12.Service{}).
-		Owns(&v13.Ingress{}).
-		Complete(r)
+		Owns(&v13.Ingress{})
+
+	// Watch the generated monitoring resources so a deleted ServiceMonitor or
+	// PrometheusRule is restored at once. The types are optional, and a watch on
+	// a type the cluster does not serve would stop the manager, so register the
+	// watches only when discovery finds them.
+	if actions.ExpiryMonitoringAvailable() && !actions.MonitoringAPIMissing(mgr.GetRESTMapper()) {
+		for _, kind := range actions.MonitoringKinds {
+			controllerBuilder = controllerBuilder.Owns(actions.MonitoringObject(kind))
+		}
+		r.monitoringWatched = true
+	}
+
+	return controllerBuilder.Complete(r)
 }

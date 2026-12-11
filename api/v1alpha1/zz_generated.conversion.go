@@ -2735,6 +2735,7 @@ func autoConvert_v1_TufSpec_To_v1alpha1_TufSpec(in *v1.TufSpec, out *TufSpec, s 
 	// WARNING: in.Rekor requires manual conversion: inconvertible types ([]github.com/securesign/operator/api/v1.TrustRootBinding vs github.com/securesign/operator/api/v1alpha1.RekorService)
 	// WARNING: in.Tsa requires manual conversion: inconvertible types (*[]github.com/securesign/operator/api/v1.TrustRootBinding vs github.com/securesign/operator/api/v1alpha1.TsaService)
 	// WARNING: in.TrustedCA requires manual conversion: does not exist in peer-type
+	// WARNING: in.Monitoring requires manual conversion: does not exist in peer-type
 	// WARNING: in.PodExtensions requires manual conversion: does not exist in peer-type
 	return nil
 }

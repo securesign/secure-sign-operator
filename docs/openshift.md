@@ -55,6 +55,71 @@ oc get pods -n openshift-rhtas-operator
 
 The operator pod should be `1/1 Running`. Prometheus scraping is configured automatically via a ServiceMonitor with service-serving-cert TLS.
 
+## Monitor TUF expiration
+
+The operator creates a `tuf-expiry-metrics` Service, ServiceMonitor, and PrometheusRule in the same namespace as TUF. Enable [OpenShift user workload monitoring](https://docs.redhat.com/en/documentation/monitoring_stack_for_red_hat_openshift/4.20/html/configuring_user_workload_monitoring/preparing-to-configure-the-monitoring-stack-uwm) for that namespace. Configure an [Alertmanager receiver](https://docs.redhat.com/en/documentation/monitoring_stack_for_red_hat_openshift/4.20/html/configuring_user_workload_monitoring/configuring-alerts-and-notifications-uwm) to receive notifications outside the OpenShift console.
+
+| Alert | When it fires | What to check |
+|---|---|---|
+| `RHTASTUFExpiring` | A published metadata role or an active Fulcio or TSA certificate expires within the warning window, 30 days by default. It resolves when `RHTASTUFExpired` starts firing, five minutes after the deadline. | Schedule a metadata refresh or certificate rotation for the reported instance. |
+| `RHTASTUFExpired` | A published metadata role or an active Fulcio or TSA certificate has expired. | Refresh the metadata or rotate the affected certificate chain. |
+| `RHTASTUFExpirationMonitoringUnavailable` | OpenShift cannot scrape expiration metrics, or the exporter cannot read the published repository. | Check the scrape target and the `tuf-expiry-metrics` container logs. |
+
+If the exporter cannot read consistent metadata, it publishes no expiration
+dates for that instance, so the expiry alerts for that instance resolve. Treat
+`RHTASTUFExpirationMonitoringUnavailable` as a reason to check expiration
+manually. The `tuf-expiry-metrics` container logs its instance, repository
+path, and listen address at startup and each read error afterwards. It keeps
+running after errors so that a monitoring problem cannot stop TUF serving.
+
+Certificate alerts name the subject common name and the SHA-256 fingerprint,
+because one chain contributes a separate alert for each of its certificates.
+
+Use the refresh or certificate rotation procedures in the
+[RHTAS administration guide](https://docs.redhat.com/en/documentation/red_hat_trusted_artifact_signer/1.5/administer-rotate_your_certificates_and_keys).
+The exporter reads the published repository on each scrape. Alerts reflect
+the new dates after the updated metadata or certificate chain is published.
+
+### Configure expiration monitoring
+
+Expiration monitoring is on by default. Change it on the Tuf spec, either
+standalone or under `spec.tuf` of a Securesign resource:
+
+```yaml
+spec:
+  monitoring:
+    # Shorten the warning for roles that are refreshed more often than monthly.
+    expirationWarning: 168h
+    metrics:
+      # false also removes the exporter sidecar and the metrics Service,
+      # and turns off alerting whatever serviceMonitor says.
+      enabled: true
+    serviceMonitor:
+      # false keeps the metrics but removes the ServiceMonitor and the PrometheusRule.
+      enabled: true
+```
+
+Turning a switch off deletes only the resources the operator owns. A
+`tuf-expiry-metrics` Service, ServiceMonitor, or PrometheusRule that belongs to
+something else, or that is paused, is left in place.
+
+The operator owns the generated resources and restores its own fields, so
+edits to the `tuf-expiry-metrics` PrometheusRule are overwritten on the next
+reconcile. To hand-tune the rules, pause reconciliation of that PrometheusRule.
+
+```sh
+oc annotate prometheusrule tuf-expiry-metrics -n trusted-artifact-signer \
+  rhtas.redhat.com/pause-reconciliation=true
+```
+
+The operator then leaves that object alone until the annotation is removed,
+including when monitoring is switched off.
+
+With alerting enabled, deleting a generated ServiceMonitor or PrometheusRule
+triggers reconciliation if the operator found both monitoring APIs at startup.
+If either API was unavailable at startup, the operator checks for missing
+resources on a ten-minute interval until it restarts.
+
 ## Uninstall
 
 **OLM install**: Delete the Subscription and ClusterServiceVersion from the OpenShift web console, or:
