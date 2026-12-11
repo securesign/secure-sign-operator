@@ -33,7 +33,14 @@ func TestServiceRefOrAutoload_RefWithNamespace(t *testing.T) {
 	rekor := &rhtasv1.Rekor{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-rekor", Namespace: "other-ns"},
 	}
-	cl := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(rekor).Build()
+	grant := &rhtasv1.ServiceReferenceGrant{
+		ObjectMeta: metav1.ObjectMeta{Name: "allow-default", Namespace: "other-ns"},
+		Spec: rhtasv1.ServiceReferenceGrantSpec{
+			FromNamespaces: []string{"default-ns"},
+			To:             []rhtasv1.ServiceReferenceGrantTarget{{Kind: "Rekor", Name: "my-rekor"}},
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(rekor, grant).Build()
 
 	instance := &rhtasv1.Rekor{}
 	err := serviceRefOrAutoload(t.Context(), cl, rhtasv1.ServiceReference{
@@ -43,6 +50,52 @@ func TestServiceRefOrAutoload_RefWithNamespace(t *testing.T) {
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(instance.Name).To(Equal("my-rekor"))
 	g.Expect(instance.Namespace).To(Equal("other-ns"))
+}
+
+func TestServiceRefOrAutoload_RefWithoutGrantDenied(t *testing.T) {
+	g := NewWithT(t)
+	rekor := &rhtasv1.Rekor{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-rekor", Namespace: "other-ns"},
+	}
+	cl := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(rekor).Build()
+
+	instance := &rhtasv1.Rekor{}
+	err := serviceRefOrAutoload(t.Context(), cl, rhtasv1.ServiceReference{
+		Ref: &rhtasv1.ServiceReferenceRef{Name: "my-rekor", Namespace: "other-ns"},
+	}, "default-ns", instance)
+
+	g.Expect(err).To(MatchError(ContainSubstring(ErrReferenceNotAllowed.Error())))
+	g.Expect(instance.Name).To(BeEmpty())
+}
+
+func TestAuthorizeServiceReferenceRequiresMatchingSourceAndTarget(t *testing.T) {
+	tests := []struct {
+		name       string
+		from       string
+		targetKind string
+		targetName string
+	}{
+		{name: "source namespace mismatch", from: "other-source", targetKind: "Rekor", targetName: "my-rekor"},
+		{name: "target kind mismatch", from: "default-ns", targetKind: "Fulcio", targetName: "my-rekor"},
+		{name: "target name mismatch", from: "default-ns", targetKind: "Rekor", targetName: "other-rekor"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			grant := &rhtasv1.ServiceReferenceGrant{
+				ObjectMeta: metav1.ObjectMeta{Name: "allow-default", Namespace: "other-ns"},
+				Spec: rhtasv1.ServiceReferenceGrantSpec{
+					FromNamespaces: []string{tt.from},
+					To:             []rhtasv1.ServiceReferenceGrantTarget{{Kind: tt.targetKind, Name: tt.targetName}},
+				},
+			}
+			cl := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(grant).Build()
+			err := authorizeServiceReference(t.Context(), cl,
+				&rhtasv1.ServiceReferenceRef{Name: "my-rekor", Namespace: "other-ns"},
+				"default-ns", &rhtasv1.Rekor{})
+			g := NewWithT(t)
+			g.Expect(err).To(MatchError(ContainSubstring(ErrReferenceNotAllowed.Error())))
+		})
+	}
 }
 
 func TestServiceRefOrAutoload_RefEmptyNamespaceFails(t *testing.T) {
@@ -59,7 +112,7 @@ func TestServiceRefOrAutoload_RefEmptyNamespaceFails(t *testing.T) {
 	}, "instance-ns", instance)
 
 	g.Expect(err).To(HaveOccurred())
-	g.Expect(err).To(MatchError(ErrGetServiceFailed))
+	g.Expect(err).To(MatchError(ErrReferenceNotAllowed))
 }
 
 func TestServiceRefOrAutoload_RefNotFound(t *testing.T) {

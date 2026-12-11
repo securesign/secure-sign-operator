@@ -47,6 +47,7 @@ func addKnownTypes(s *runtime.Scheme) error {
 		&Fulcio{}, &FulcioList{},
 		&Rekor{}, &RekorList{},
 		&Securesign{}, &SecuresignList{},
+		&ServiceReferenceGrant{}, &ServiceReferenceGrantList{},
 		&TimestampAuthority{}, &TimestampAuthorityList{},
 		&Trillian{}, &TrillianList{},
 		&Tuf{}, &TufList{},

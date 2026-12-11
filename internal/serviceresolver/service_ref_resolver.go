@@ -2,10 +2,12 @@ package serviceresolver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	v1 "github.com/securesign/operator/api/v1"
@@ -14,12 +16,14 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 )
 
 var (
 	ErrGetServiceFailed    = fmt.Errorf("failed to get service")
 	ErrAutodiscoveryFailed = fmt.Errorf("failed to autodiscovery service")
 	ErrServiceNotReady     = fmt.Errorf("service is not ready")
+	ErrReferenceNotAllowed = errors.New("cross-namespace service reference is not authorized")
 )
 
 // portRe matches a trailing :port, anchored to end-of-string so it can't match a
@@ -150,6 +154,9 @@ func splitGrpcAddressPort(raw string) (address, port string) {
 
 func serviceRefOrAutoload(ctx context.Context, cl client.Client, serviceRef v1.ServiceReference, instanceNamespace string, instance client.Object) error {
 	if serviceRef.Ref != nil && serviceRef.Ref.Name != "" {
+		if err := authorizeServiceReference(ctx, cl, serviceRef.Ref, instanceNamespace, instance); err != nil {
+			return err
+		}
 		if err := cl.Get(ctx, types.NamespacedName{Namespace: serviceRef.Ref.Namespace, Name: serviceRef.Ref.Name}, instance); err != nil {
 			return fmt.Errorf("%w: %w", ErrGetServiceFailed, err)
 		}
@@ -166,6 +173,36 @@ func serviceRefOrAutoload(ctx context.Context, cl client.Client, serviceRef v1.S
 		return err
 	}
 	return cl.Scheme().Convert(found, instance, nil)
+}
+
+func authorizeServiceReference(ctx context.Context, cl client.Client, ref *v1.ServiceReferenceRef, sourceNamespace string, target client.Object) error {
+	if ref.Namespace == "" {
+		return fmt.Errorf("%w: target namespace is required", ErrReferenceNotAllowed)
+	}
+	if ref.Namespace == sourceNamespace {
+		return nil
+	}
+
+	gvk, err := apiutil.GVKForObject(target, cl.Scheme())
+	if err != nil {
+		return fmt.Errorf("resolving target kind for service reference: %w", err)
+	}
+
+	grants := &v1.ServiceReferenceGrantList{}
+	if err := cl.List(ctx, grants, client.InNamespace(ref.Namespace)); err != nil {
+		return fmt.Errorf("listing service reference grants in namespace %q: %w", ref.Namespace, err)
+	}
+	for _, grant := range grants.Items {
+		if !slices.Contains(grant.Spec.FromNamespaces, sourceNamespace) {
+			continue
+		}
+		for _, allowed := range grant.Spec.To {
+			if allowed.Kind == gvk.Kind && allowed.Name == ref.Name {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: namespace %q has not granted access to %s %q", ErrReferenceNotAllowed, ref.Namespace, gvk.Kind, ref.Name)
 }
 
 func autoloadService(ctx context.Context, cl client.Client, namespace string, list client.ObjectList) (client.Object, error) {

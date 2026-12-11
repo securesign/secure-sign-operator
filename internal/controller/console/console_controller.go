@@ -155,5 +155,8 @@ func (r *consoleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return o.(*rhtasv1.Console).Spec.Api.Tuf
 			}),
 		), builder.WithPredicates(crpredicate.GenerationChangedPredicate{})).
+		Watches(&rhtasv1.ServiceReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(
+			ctrlutil.ServiceReferenceGrantWatch(mgr.GetClient(), &rhtasv1.ConsoleList{}),
+		)).
 		Complete(r)
 }

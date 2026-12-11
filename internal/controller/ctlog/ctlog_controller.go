@@ -220,5 +220,8 @@ func (r *ctlogReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return o.(*rhtasv1.CTlog).Spec.Monitoring.Tuf
 			}),
 		), builder.WithPredicates(crpredicate.GenerationChangedPredicate{})).
+		Watches(&rhtasv1.ServiceReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(
+			ctrlutil.ServiceReferenceGrantWatch(mgr.GetClient(), &rhtasv1.CTlogList{}),
+		)).
 		Complete(r)
 }

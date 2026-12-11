@@ -205,5 +205,8 @@ func (r *rekorReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return o.(*rhtasv1.Rekor).Spec.Monitoring.Tuf
 			}),
 		), builder.WithPredicates(crpredicate.GenerationChangedPredicate{})).
+		Watches(&rhtasv1.ServiceReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(
+			ctrlutil.ServiceReferenceGrantWatch(mgr.GetClient(), &rhtasv1.RekorList{}),
+		)).
 		Complete(r)
 }
