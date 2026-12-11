@@ -11,6 +11,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
+// ServiceRefWatch maps service events to reconciliation requests using one
+// reference per listed object. It matches explicit references by name and
+// namespace and uses same-namespace autodiscovery when both Ref and URL are unset.
 func ServiceRefWatch(cl client.Client, listObj client.ObjectList, getRef func(client.Object) rhtasv1.ServiceReference) handler.MapFunc {
 	return func(ctx context.Context, object client.Object) []reconcile.Request {
 		list := listObj.DeepCopyObject().(client.ObjectList)

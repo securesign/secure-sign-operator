@@ -1,5 +1,7 @@
 package constants
 
+import "time"
+
 const (
 	ComponentName       = "tuf"
 	DeploymentName      = "tuf"
@@ -16,4 +18,19 @@ const (
 	RepositoryVersionAnnotation = "rhtas.redhat.com/tuf-version"
 	TufVersionV1                = "v1"
 	OperatorName                = "rhtas.redhat.com"
+	TufCliApiVersion            = "rhtas.tufcli/" + TufVersionV1
+)
+
+const (
+	MaxTrustRootSyncRetries = 5
+	TrustRootSyncRetryBase  = 30 * time.Second
+	TrustRootSyncRetryMax   = 10 * time.Minute
+	RetryAtAnnotation       = "rhtas.redhat.com/retry-at"
+)
+
+const (
+	TrustRootSynced      = "trustroot-synchronized"
+	SyncRetriesExhausted = "SyncRetriesExhausted"
+	SyncInProgress       = "SyncInProgress"
+	Synchronized         = "Synchronized"
 )
