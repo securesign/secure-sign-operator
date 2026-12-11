@@ -178,3 +178,23 @@ func TestServiceRefWatch(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceReferenceGrantWatchEnqueuesSourceNamespace(t *testing.T) {
+	grant := &rhtasv1.ServiceReferenceGrant{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "target"},
+		Spec: rhtasv1.ServiceReferenceGrantSpec{
+			FromNamespaces: []string{"source"},
+			To:             []rhtasv1.ServiceReferenceGrantTarget{{Kind: "Rekor", Name: "central"}},
+		},
+	}
+	fulcio := &rhtasv1.Fulcio{ObjectMeta: metav1.ObjectMeta{Name: "signer", Namespace: "source"}}
+	unrelated := &rhtasv1.Fulcio{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "elsewhere"}}
+	c := testAction.FakeClientBuilder().WithObjects(grant, fulcio, unrelated).Build()
+
+	mapFn := ServiceReferenceGrantWatch(c, &rhtasv1.FulcioList{})
+	got := mapFn(t.Context(), grant)
+
+	if len(got) != 1 || got[0].NamespacedName != (types.NamespacedName{Namespace: "source", Name: "signer"}) {
+		t.Fatalf("expected source namespace resource to be enqueued, got %v", got)
+	}
+}

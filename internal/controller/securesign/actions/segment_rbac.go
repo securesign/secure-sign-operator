@@ -6,12 +6,16 @@ import (
 
 	rhtasv1 "github.com/securesign/operator/api/v1"
 	"github.com/securesign/operator/internal/action"
+	"github.com/securesign/operator/internal/labels"
 	"github.com/securesign/operator/internal/state"
 	v1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+const segmentBackupJobComponentName = "segment-backup-installation"
 
 const (
 	namespacedNamePattern  = SegmentRBACName + "-%s"
@@ -97,7 +101,44 @@ func (i rbacAction) Handle(ctx context.Context, instance *rhtasv1.Securesign) *a
 }
 
 func (i rbacAction) cleanupResource(ctx context.Context, instance *rhtasv1.Securesign, object client.Object) *action.Result {
-	if err := client.IgnoreNotFound(i.Client.Delete(ctx, object)); err != nil {
+	err := i.Client.Get(ctx, client.ObjectKeyFromObject(object), object)
+	if apierrors.IsNotFound(err) {
+		return i.Continue()
+	}
+	if err != nil {
+		return i.Error(ctx, fmt.Errorf("could not inspect legacy RBAC resource %s: %w", object.GetName(), err), instance,
+			metav1.Condition{
+				Type:    MetricsCondition,
+				Status:  metav1.ConditionFalse,
+				Reason:  state.Failure.String(),
+				Message: err.Error(),
+			})
+	}
+
+	if !isLegacySegmentRBAC(instance, object) {
+		i.Logger.Info("skipping deletion of RBAC resource without matching RHTAS ownership labels",
+			"kind", fmt.Sprintf("%T", object),
+			"name", object.GetName(),
+			"namespace", object.GetNamespace(),
+		)
+		return i.Continue()
+	}
+
+	uid := object.GetUID()
+	if uid == "" {
+		err = fmt.Errorf("refusing to delete legacy RBAC resource %s without a UID", object.GetName())
+		return i.Error(ctx, err, instance,
+			metav1.Condition{
+				Type:    MetricsCondition,
+				Status:  metav1.ConditionFalse,
+				Reason:  state.Failure.String(),
+				Message: err.Error(),
+			})
+	}
+
+	if err := i.Client.Delete(ctx, object, &client.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &uid},
+	}); err != nil && !apierrors.IsNotFound(err) {
 		return i.Error(ctx, err, instance,
 			metav1.Condition{
 				Type:    MetricsCondition,
@@ -107,4 +148,16 @@ func (i rbacAction) cleanupResource(ctx context.Context, instance *rhtasv1.Secur
 			})
 	}
 	return i.Continue()
+}
+
+func isLegacySegmentRBAC(instance *rhtasv1.Securesign, object client.Object) bool {
+	expected := labels.For(segmentBackupJobComponentName, SegmentBackupCronJobName, instance.Name)
+	expected[labels.LabelAppNamespace] = instance.Namespace
+	actual := object.GetLabels()
+	for key, value := range expected {
+		if actual[key] != value {
+			return false
+		}
+	}
+	return true
 }

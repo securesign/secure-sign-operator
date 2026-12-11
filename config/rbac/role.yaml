@@ -236,3 +236,11 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - rhtas.redhat.com
+  resources:
+  - servicereferencegrants
+  verbs:
+  - get
+  - list
+  - watch

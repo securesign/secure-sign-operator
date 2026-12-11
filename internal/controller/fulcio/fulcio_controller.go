@@ -172,6 +172,9 @@ func (r *fulcioReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			// Trigger Fulcio reconciliation when CTlog's active shard prefix changes
 			ctlogStatusLogsChangedPredicate(),
 		))).
+		Watches(&rhtasv1.ServiceReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(
+			ctrlutil.ServiceReferenceGrantWatch(mgr.GetClient(), &rhtasv1.FulcioList{}),
+		)).
 		Complete(r)
 }
 

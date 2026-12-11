@@ -51,6 +51,11 @@ spec:
       kind: Securesign
       name: securesigns.rhtas.redhat.com
       version: v1
+    - description: ServiceReferenceGrant authorizes cross-namespace component references
+      displayName: Service Reference Grant
+      kind: ServiceReferenceGrant
+      name: servicereferencegrants.rhtas.redhat.com
+      version: v1
     - description: TimestampAuthority is the Schema for the timestampauthorities API
       displayName: Timestamp Authority
       kind: TimestampAuthority

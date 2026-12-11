@@ -792,7 +792,21 @@ func TestDeployAction_Handle_RefCtlogAddress_DifferentNamespace(t *testing.T) {
 		},
 	}
 
-	dp, err := handleDeployment(t, instance, ctlog)
+	grant := &rhtasv1.ServiceReferenceGrant{
+		ObjectMeta: v1.ObjectMeta{
+			Name:      "allow-fulcio",
+			Namespace: "other-namespace",
+		},
+		Spec: rhtasv1.ServiceReferenceGrantSpec{
+			FromNamespaces: []string{instance.Namespace},
+			To: []rhtasv1.ServiceReferenceGrantTarget{{
+				Kind: "CTlog",
+				Name: ctlog.Name,
+			}},
+		},
+	}
+
+	dp, err := handleDeployment(t, instance, ctlog, grant)
 	g.Expect(err).ShouldNot(HaveOccurred())
 	g.Expect(dp).ShouldNot(BeNil())
 

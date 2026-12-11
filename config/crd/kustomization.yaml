@@ -10,6 +10,7 @@ resources:
 - bases/rhtas.redhat.com_ctlogs.yaml
 - bases/rhtas.redhat.com_timestampauthorities.yaml
 - bases/rhtas.redhat.com_consoles.yaml
+- bases/rhtas.redhat.com_servicereferencegrants.yaml
 #+kubebuilder:scaffold:crdkustomizeresource
 
 patches:
