@@ -9,5 +9,6 @@ const (
 	CTlogCondition           = "CTlogAvailable"
 	SegmentBackupCronJobName = "segment-backup-nightly-metrics"
 	SegmentRBACName          = "rhtas-segment-backup-job"
+	SegmentBackupJobName     = "segment-backup-installation"
 	MetricsCondition         = "MetricsAvailable"
 )
