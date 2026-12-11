@@ -28,6 +28,12 @@ patches:
   patch: |
     - op: remove
       path: /metadata/annotations/service.beta.openshift.io~1inject-cabundle
+# Remove service-ca inject-cabundle from ValidatingWebhookConfiguration.
+- target:
+    kind: ValidatingWebhookConfiguration
+  patch: |
+    - op: remove
+      path: /metadata/annotations/service.beta.openshift.io~1inject-cabundle
 # Remove service-ca serving-cert-secret-name from the webhook Service.
 - target:
     kind: Service
