@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -45,6 +46,7 @@ const (
 	webhookServiceName = "webhook-service"
 	webhookSecretName  = "webhook-server-cert"
 	webhookMWCName     = "mutating-webhook-configuration"
+	webhookVWCName     = "validating-webhook-configuration"
 )
 
 func TestCustomInstall(t *testing.T) {
@@ -344,32 +346,47 @@ func createWebhookInfra(ctx context.Context, cli runtimeCli.Client, ns string) {
 	equivalent := admissionregistrationv1.Equivalent
 	none := admissionregistrationv1.SideEffectClassNone
 	webhooks := make([]admissionregistrationv1.MutatingWebhook, 0, len(webhookResources))
+	validatingWebhooks := make([]admissionregistrationv1.ValidatingWebhook, 0, len(webhookResources))
+	clientConfig := func(path string) admissionregistrationv1.WebhookClientConfig {
+		return admissionregistrationv1.WebhookClientConfig{
+			Service: &admissionregistrationv1.ServiceReference{
+				Name:      webhookServiceName,
+				Namespace: ns,
+				Path:      ptr.To(path),
+			},
+			CABundle: caPEM,
+		}
+	}
 	for _, wh := range webhookResources {
+		rules := []admissionregistrationv1.RuleWithOperations{{
+			Operations: []admissionregistrationv1.OperationType{
+				admissionregistrationv1.Create,
+				admissionregistrationv1.Update,
+			},
+			Rule: admissionregistrationv1.Rule{
+				APIGroups:   []string{"rhtas.redhat.com"},
+				APIVersions: []string{"v1"},
+				Resources:   []string{wh.resource},
+			},
+		}}
 		webhooks = append(webhooks, admissionregistrationv1.MutatingWebhook{
 			Name:                    wh.name,
 			AdmissionReviewVersions: []string{"v1"},
-			ClientConfig: admissionregistrationv1.WebhookClientConfig{
-				Service: &admissionregistrationv1.ServiceReference{
-					Name:      webhookServiceName,
-					Namespace: ns,
-					Path:      ptr.To(wh.path),
-				},
-				CABundle: caPEM,
-			},
-			FailurePolicy: &fail,
-			MatchPolicy:   &equivalent,
-			SideEffects:   &none,
-			Rules: []admissionregistrationv1.RuleWithOperations{{
-				Operations: []admissionregistrationv1.OperationType{
-					admissionregistrationv1.Create,
-					admissionregistrationv1.Update,
-				},
-				Rule: admissionregistrationv1.Rule{
-					APIGroups:   []string{"rhtas.redhat.com"},
-					APIVersions: []string{"v1"},
-					Resources:   []string{wh.resource},
-				},
-			}},
+			ClientConfig:            clientConfig(wh.path),
+			FailurePolicy:           &fail,
+			MatchPolicy:             &equivalent,
+			SideEffects:             &none,
+			Rules:                   rules,
+		})
+		kind := strings.TrimPrefix(wh.path, "/mutate-rhtas-redhat-com-v1-")
+		validatingWebhooks = append(validatingWebhooks, admissionregistrationv1.ValidatingWebhook{
+			Name:                    "v" + kind + ".rhtas.redhat.com",
+			AdmissionReviewVersions: []string{"v1"},
+			ClientConfig:            clientConfig("/validate-rhtas-redhat-com-v1-" + kind),
+			FailurePolicy:           &fail,
+			MatchPolicy:             &equivalent,
+			SideEffects:             &none,
+			Rules:                   rules,
 		})
 	}
 	mwc := &admissionregistrationv1.MutatingWebhookConfiguration{
@@ -379,6 +396,10 @@ func createWebhookInfra(ctx context.Context, cli runtimeCli.Client, ns string) {
 		Webhooks: webhooks,
 	}
 	Expect(cli.Create(ctx, mwc)).To(Succeed())
+	Expect(cli.Create(ctx, &admissionregistrationv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: webhookVWCName},
+		Webhooks:   validatingWebhooks,
+	})).To(Succeed())
 
 	for _, wh := range webhookResources {
 		patchCRDWebhook(ctx, cli, wh.resource+".rhtas.redhat.com", ns, caPEM)
@@ -400,6 +421,7 @@ func cleanupWebhookInfra(ctx context.Context, cli runtimeCli.Client, ns string) 
 		ObjectMeta: metav1.ObjectMeta{Name: webhookMWCName},
 	}
 	_ = cli.Delete(ctx, mwc)
+	_ = cli.Delete(ctx, &admissionregistrationv1.ValidatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: webhookVWCName}})
 
 	_ = cli.Delete(ctx, &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: webhookSecretName, Namespace: ns}})
 	_ = cli.Delete(ctx, &v1.Service{ObjectMeta: metav1.ObjectMeta{Name: webhookServiceName, Namespace: ns}})

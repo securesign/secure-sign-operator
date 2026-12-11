@@ -34,6 +34,13 @@ patches:
     - op: add
       path: /metadata/annotations/service.beta.openshift.io~1inject-cabundle
       value: "true"
+# Inject CA bundle into ValidatingWebhookConfiguration
+- target:
+    kind: ValidatingWebhookConfiguration
+  patch: |
+    - op: add
+      path: /metadata/annotations/service.beta.openshift.io~1inject-cabundle
+      value: "true"
 - target:
     kind: Deployment
     name: operator-controller-manager

@@ -70,46 +70,61 @@ func VerifyAllComponents(ctx context.Context, cli runtimeCli.Client, s *rhtasv1.
 }
 
 func withPathAndCABundle(path string) OmegaMatcher {
-	hasPath := WithTransform(func(w admissionregistrationv1.MutatingWebhook) string {
-		return *w.ClientConfig.Service.Path
+	hasPath := WithTransform(func(c admissionregistrationv1.WebhookClientConfig) string {
+		return *c.Service.Path
 	}, Equal(path))
-	hasCABundle := WithTransform(func(w admissionregistrationv1.MutatingWebhook) []byte {
-		return w.ClientConfig.CABundle
+	hasCABundle := WithTransform(func(c admissionregistrationv1.WebhookClientConfig) []byte {
+		return c.CABundle
 	}, Not(BeEmpty()))
 	return And(hasPath, hasCABundle)
 }
 
+// rhtasWebhook returns the client config of an RHTAS admission webhook, or nil.
+func rhtasWebhook(c admissionregistrationv1.WebhookClientConfig) *admissionregistrationv1.WebhookClientConfig {
+	if c.Service == nil || c.Service.Path == nil {
+		return nil
+	}
+	if strings.HasPrefix(*c.Service.Path, "/mutate-rhtas-redhat-com-") || strings.HasPrefix(*c.Service.Path, "/validate-rhtas-redhat-com-") {
+		return &c
+	}
+	return nil
+}
+
 func VerifyWebhook(ctx context.Context, cli runtimeCli.Client) {
+	kinds := []string{"ctlog", "fulcio", "rekor", "securesign", "timestampauthority", "trillian", "tuf"}
+	expected := make([]any, 0, 2*len(kinds))
+	for _, k := range kinds {
+		expected = append(expected,
+			withPathAndCABundle("/mutate-rhtas-redhat-com-v1-"+k),
+			withPathAndCABundle("/validate-rhtas-redhat-com-v1-"+k))
+	}
+
 	Eventually(func(g Gomega) {
+		// Kustomize creates a single configuration per type with all webhooks;
+		// OLM creates a separate configuration per webhook definition.
+		var all []admissionregistrationv1.WebhookClientConfig
+
 		mwcList := &admissionregistrationv1.MutatingWebhookConfigurationList{}
 		g.Expect(cli.List(ctx, mwcList)).To(Succeed())
-
-		// Collect all webhook paths and CABundles across all MWCs.
-		// Kustomize creates a single MWC with all 7 webhooks;
-		// OLM creates a separate MWC per webhook definition.
-		g.Expect(mwcList.Items).To(WithTransform(
-			func(items []admissionregistrationv1.MutatingWebhookConfiguration) []admissionregistrationv1.MutatingWebhook {
-				var all []admissionregistrationv1.MutatingWebhook
-				for _, mwc := range items {
-					for _, w := range mwc.Webhooks {
-						if w.ClientConfig.Service != nil && w.ClientConfig.Service.Path != nil &&
-							strings.HasPrefix(*w.ClientConfig.Service.Path, "/mutate-rhtas-redhat-com-") {
-							all = append(all, w)
-						}
-					}
+		for _, mwc := range mwcList.Items {
+			for _, w := range mwc.Webhooks {
+				if c := rhtasWebhook(w.ClientConfig); c != nil {
+					all = append(all, *c)
 				}
-				return all
-			},
-			ContainElements(
-				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-ctlog"),
-				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-fulcio"),
-				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-rekor"),
-				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-securesign"),
-				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-timestampauthority"),
-				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-trillian"),
-				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-tuf"),
-			),
-		))
+			}
+		}
+
+		vwcList := &admissionregistrationv1.ValidatingWebhookConfigurationList{}
+		g.Expect(cli.List(ctx, vwcList)).To(Succeed())
+		for _, vwc := range vwcList.Items {
+			for _, w := range vwc.Webhooks {
+				if c := rhtasWebhook(w.ClientConfig); c != nil {
+					all = append(all, *c)
+				}
+			}
+		}
+
+		g.Expect(all).To(ContainElements(expected...))
 	}).Should(Succeed())
 }
 
