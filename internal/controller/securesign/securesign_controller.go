@@ -96,7 +96,6 @@ func (r *securesignReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	acs := []action.Action[*rhtasv1alpha1.Securesign]{
 		actions.NewInitializeStatusAction(),
-		actions.NewSBJRBACAction(),
 		actions.NewSegmentBackupCronJobAction(),
 		actions.NewTrillianAction(),
 		actions.NewFulcioAction(),

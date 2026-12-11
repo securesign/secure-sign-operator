@@ -48,6 +48,7 @@ import (
 	v1 "github.com/openshift/api/operator/v1"
 	routev1 "github.com/openshift/api/route/v1"
 	"github.com/securesign/operator/internal/clidownload"
+	"github.com/securesign/operator/internal/migration"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -268,6 +269,14 @@ func main() {
 	}
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		setupLog.Error(err, "unable to set up ready check")
+		os.Exit(1)
+	}
+
+	if err := mgr.Add(&migration.SegmentRBACCleanup{
+		Client: mgr.GetClient(),
+		Log:    setupLog.WithName("segment-rbac-cleanup"),
+	}); err != nil {
+		setupLog.Error(err, "unable to set up segment RBAC cleanup migration")
 		os.Exit(1)
 	}
 
