@@ -21,6 +21,8 @@ import (
 	_ "embed"
 	"reflect"
 	"strconv"
+	"strings"
+	"testing"
 	"time"
 
 	"github.com/securesign/operator/internal/apis"
@@ -29,6 +31,7 @@ import (
 	"github.com/securesign/operator/internal/labels"
 	"github.com/securesign/operator/internal/state"
 	k8sTest "github.com/securesign/operator/internal/testing/kubernetes"
+	fipsutil "github.com/securesign/operator/internal/utils/fips"
 	"github.com/securesign/operator/internal/utils/kubernetes"
 	apilabels "k8s.io/apimachinery/pkg/labels"
 
@@ -43,8 +46,14 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	batchv1ac "k8s.io/client-go/applyconfigurations/batch/v1"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 //go:embed testdata/public_key.pem
@@ -352,6 +361,96 @@ var _ = Describe("TUF controller", func() {
 		})
 	})
 })
+
+func TestRefreshBlockedByFIPS(t *testing.T) {
+	enabled := fipsutil.Enabled
+	fipsutil.Enabled = func() bool { return true }
+	t.Cleanup(func() { fipsutil.Enabled = enabled })
+
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{rhtasv1.AddToScheme, batchv1.AddToScheme, corev1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "testing"}}
+	material := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "component-material", Namespace: namespace.Name},
+		// The resolver accepts the public key's DER. FIPS validation rejects the unsupported PEM label.
+		Data: map[string][]byte{"key": []byte(strings.ReplaceAll(tufTestPublicKeyPEM, "PUBLIC KEY", "TEST KEY"))},
+	}
+	ref := &rhtasv1.SecretKeySelector{LocalObjectReference: rhtasv1.LocalObjectReference{Name: material.Name}, Key: "key"}
+	binding := rhtasv1.TrustRootBinding{ServiceReference: rhtasv1.ServiceReference{URL: "https://example.test"}, SecretRef: ref}
+	instance := &rhtasv1.Tuf{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-tuf", Namespace: namespace.Name, UID: "test-tuf-uid", Generation: 2,
+			Annotations: map[string]string{tufConstants.RepositoryVersionAnnotation: tufConstants.TufVersionV1},
+		},
+		Spec: rhtasv1.TufSpec{
+			Pvc:    rhtasv1.Pvc{Name: "repo-pvc"},
+			Rekor:  []rhtasv1.TrustRootBinding{binding},
+			Ctlog:  []rhtasv1.TrustRootBinding{binding},
+			Fulcio: []rhtasv1.TrustRootBindingWithOIDC{{TrustRootBinding: binding, OIDCIssuers: []string{"https://issuer.example.test"}}},
+			Metadata: &rhtasv1.TufMetadataConfig{
+				RoleAutoRefresh: true,
+				Timestamp: &rhtasv1.TufRoleConfig{
+					ExpirationPolicy: &metav1.Duration{Duration: 24 * time.Hour},
+					RefreshInterval:  &metav1.Duration{Duration: 12 * time.Hour},
+					Signer: &rhtasv1.TufSigner{KeyRef: &rhtasv1.SecretKeySelector{
+						LocalObjectReference: rhtasv1.LocalObjectReference{Name: "tuf-root-keys"}, Key: "timestamp.pem",
+					}},
+				},
+			},
+		},
+		Status: rhtasv1.TufStatus{
+			PvcName: "repo-pvc",
+			Conditions: []metav1.Condition{
+				{Type: constants.ReadyCondition, Status: metav1.ConditionTrue, Reason: state.Ready.String()},
+				{Type: tufConstants.RepositoryCondition, Status: metav1.ConditionTrue, Reason: state.Ready.String()},
+				{Type: fipsutil.FIPSCondition, Status: metav1.ConditionTrue, Reason: "FIPSValid", ObservedGeneration: 1},
+			},
+		},
+	}
+	for _, name := range []string{rhtasv1.TufKeyRekor, rhtasv1.TufKeyCTFE, rhtasv1.TufKeyFulcio} {
+		instance.Status.Keys = append(instance.Status.Keys, rhtasv1.TufKeyStatus{Name: name, SecretRef: ref})
+		instance.Status.Conditions = append(instance.Status.Conditions, metav1.Condition{
+			Type: name, Status: metav1.ConditionTrue, Reason: state.Ready.String(),
+		})
+	}
+	schedule := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{
+		Name: instance.Name + "-tuf-refresh-timestamp", Namespace: instance.Namespace, UID: "refresh-cronjob-uid",
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(instance, rhtasv1.GroupVersion.WithKind("Tuf"))},
+	}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(instance).
+		WithObjects(instance, namespace, material, schedule).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+				if _, ok := obj.(*batchv1ac.CronJobApplyConfiguration); ok {
+					t.Fatal("refresh CronJob must not be applied when FIPS validation fails")
+				}
+				return c.Apply(ctx, obj, opts...)
+			},
+		}).Build()
+	reconciler := NewReconciler(c, scheme, nil).(*tufReconciler)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(instance)}
+
+	res, err := reconciler.Reconcile(t.Context(), req)
+	if err != nil || res.RequeueAfter == 0 {
+		t.Fatalf("expected to wait for refresh cleanup, got result %+v, error %v", res, err)
+	}
+	if err := c.Get(t.Context(), req.NamespacedName, instance); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.IsStatusConditionFalse(instance.Status.Conditions, fipsutil.FIPSCondition) {
+		t.Fatal("expected a failed FIPS condition")
+	}
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(schedule), schedule); !errors.IsNotFound(err) {
+		t.Fatalf("expected the existing refresh CronJob to be deleted, got %v", err)
+	}
+	if _, err := reconciler.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func setStatusURL(obj apis.AddressableObject, url string) bool {
 	v := reflect.ValueOf(obj)

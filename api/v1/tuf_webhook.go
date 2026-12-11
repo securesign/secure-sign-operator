@@ -2,7 +2,9 @@ package v1
 
 import (
 	"context"
+	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -20,5 +22,9 @@ func SetupTufWebhookWithManager(mgr ctrl.Manager) error {
 func (d *TufDefaulter) Default(ctx context.Context, obj *Tuf) error {
 	logf.FromContext(ctx).WithName("Tuf").Info("setting defaults", "name", obj.Name)
 	obj.Spec.SetDefaults()
+	owner := metav1.GetControllerOf(obj)
+	if owner == nil || owner.Kind != "Securesign" || !strings.HasPrefix(owner.APIVersion, GroupVersion.Group+"/") {
+		obj.Spec.setMetadataDefaults(ctx)
+	}
 	return nil
 }
