@@ -19,6 +19,7 @@ import (
 	"github.com/securesign/operator/internal/state"
 	"github.com/securesign/operator/internal/utils/kubernetes"
 	"github.com/securesign/operator/internal/utils/kubernetes/servicemonitor"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -36,11 +37,6 @@ import (
 // exporter image. It does not consider the instance's own switches.
 func ExpiryMonitoringAvailable() bool {
 	return kubernetes.IsOpenShift() && images.Registry.Get(images.TufExpiryExporter) != ""
-}
-
-// ExpiryExporterEnabled reports whether the exporter sidecar should run for this instance.
-func ExpiryExporterEnabled(instance *rhtasv1.Tuf) bool {
-	return ExpiryMonitoringAvailable() && instance.ExpiryMetricsEnabled()
 }
 
 // MonitoringKinds are the optional monitoring.coreos.com types this feature owns.
@@ -66,12 +62,13 @@ func MonitoringAPIMissing(mapper meta.RESTMapper) bool {
 	return false
 }
 
-func NewExpiryMonitoringAction() *expiryMonitoringAction {
-	return &expiryMonitoringAction{}
+func NewExpiryMonitoringAction(apiReader client.Reader) *expiryMonitoringAction {
+	return &expiryMonitoringAction{apiReader: apiReader}
 }
 
 type expiryMonitoringAction struct {
 	action.BaseAction
+	apiReader  client.Reader
 	needsRetry bool
 }
 
@@ -79,10 +76,10 @@ func (i expiryMonitoringAction) Name() string {
 	return "create TUF expiration monitoring"
 }
 
-// CanHandle stays true when the instance disables monitoring, so that resources
-// created by an earlier generation are removed.
+// CanHandle stays true on OpenShift when monitoring is disabled or its image is
+// removed, so that resources created earlier are cleaned up.
 func (i expiryMonitoringAction) CanHandle(_ context.Context, instance *rhtasv1.Tuf) bool {
-	return ExpiryMonitoringAvailable() && state.FromInstance(instance, constants.ReadyCondition) >= state.Creating
+	return kubernetes.IsOpenShift() && state.FromInstance(instance, constants.ReadyCondition) >= state.Creating
 }
 
 // NeedsRetry lets the controller schedule a retry after the serving actions run.
@@ -104,7 +101,8 @@ func (i *expiryMonitoringAction) Handle(ctx context.Context, instance *rhtasv1.T
 }
 
 func (i expiryMonitoringAction) reconcileMonitoring(ctx context.Context, instance *rhtasv1.Tuf) error {
-	alertingEnabled := instance.ExpiryAlertingEnabled()
+	available := ExpiryMonitoringAvailable()
+	alertingEnabled := available && instance.ExpiryAlertingEnabled()
 	var cleanupErr error
 	if !alertingEnabled {
 		cleanupErr = errors.Join(
@@ -112,17 +110,20 @@ func (i expiryMonitoringAction) reconcileMonitoring(ctx context.Context, instanc
 			i.deleteMonitoringResource(ctx, instance, "PrometheusRule"),
 		)
 	}
-	if !instance.ExpiryMetricsEnabled() {
-		return errors.Join(cleanupErr, i.deleteService(ctx, instance))
+	if !available || !instance.ExpiryMetricsEnabled() {
+		deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: tufConstants.ExpiryExporterName, Namespace: instance.Namespace}}
+		service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: tufConstants.ExpiryMetricsName, Namespace: instance.Namespace}}
+		return errors.Join(cleanupErr, i.deleteOwned(ctx, instance, deployment, "exporter Deployment"),
+			i.deleteOwned(ctx, instance, service, "metrics Service"))
 	}
 
+	exporterLabels := labels.For(tufConstants.ComponentName, tufConstants.ExpiryExporterName, instance.Name)
 	serviceLabels := labels.For(tufConstants.ComponentName, tufConstants.ExpiryMetricsName, instance.Name)
-	if err := i.applyService(ctx, instance, serviceLabels); err != nil {
-		return errors.Join(cleanupErr, fmt.Errorf("apply metrics Service: %w", err))
-	}
+	metricsErr := errors.Join(i.applyExporterDeployment(ctx, instance, exporterLabels),
+		i.applyService(ctx, instance, serviceLabels, exporterLabels))
 
 	if !alertingEnabled {
-		return cleanupErr
+		return errors.Join(cleanupErr, metricsErr)
 	}
 
 	objectMeta, err := traits.Apply(
@@ -131,14 +132,9 @@ func (i expiryMonitoringAction) reconcileMonitoring(ctx context.Context, instanc
 		traits.Labels[*metav1ac.ObjectMetaApplyConfiguration](serviceLabels),
 	)
 	if err != nil {
-		return err
+		return errors.Join(metricsErr, err)
 	}
-	return errors.Join(i.applyMonitor(ctx, objectMeta, serviceLabels), i.applyRules(ctx, objectMeta, instance))
-}
-
-func (i expiryMonitoringAction) deleteService(ctx context.Context, instance *rhtasv1.Tuf) error {
-	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: tufConstants.ExpiryMetricsName, Namespace: instance.Namespace}}
-	return i.deleteOwned(ctx, instance, service, "Service")
+	return errors.Join(metricsErr, i.applyMonitor(ctx, instance, objectMeta, serviceLabels), i.applyRules(ctx, objectMeta, instance))
 }
 
 func (i expiryMonitoringAction) deleteMonitoringResource(ctx context.Context, instance *rhtasv1.Tuf, kind string) error {
@@ -154,7 +150,7 @@ func (i expiryMonitoringAction) deleteMonitoringResource(ctx context.Context, in
 // hand-tune the generated rules, so it has to hold for deletion as well as for
 // apply. The preconditions close the gap between the read and the delete.
 func (i expiryMonitoringAction) deleteOwned(ctx context.Context, instance *rhtasv1.Tuf, object client.Object, kind string) error {
-	if err := i.Client.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
+	if err := i.apiReader.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			return nil
 		}
@@ -181,11 +177,11 @@ func (i expiryMonitoringAction) deleteOwned(ctx context.Context, instance *rhtas
 	return nil
 }
 
-func (i expiryMonitoringAction) applyService(ctx context.Context, instance *rhtasv1.Tuf, serviceLabels map[string]string) error {
+func (i expiryMonitoringAction) applyService(ctx context.Context, instance *rhtasv1.Tuf, serviceLabels, exporterLabels map[string]string) error {
 	service, err := traits.Apply(
 		corev1ac.Service(tufConstants.ExpiryMetricsName, instance.Namespace).
 			WithSpec(corev1ac.ServiceSpec().
-				WithSelector(labels.For(tufConstants.ComponentName, tufConstants.DeploymentName, instance.Name)).
+				WithSelector(exporterLabels).
 				WithPorts(corev1ac.ServicePort().
 					WithName(tufConstants.ExpiryMetricsPortName).
 					WithProtocol(corev1.ProtocolTCP).
@@ -195,16 +191,19 @@ func (i expiryMonitoringAction) applyService(ctx context.Context, instance *rhta
 		traits.Labels[*corev1ac.ServiceApplyConfiguration](serviceLabels),
 	)
 	if err != nil {
-		return err
+		return fmt.Errorf("build metrics Service: %w", err)
 	}
 
-	_, err = kubernetes.Apply(ctx, i.Client, service, &corev1.Service{
+	live := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: tufConstants.ExpiryMetricsName, Namespace: instance.Namespace},
-	})
-	return err
+	}
+	if err := kubernetes.ApplyOwned(ctx, i.Client, i.apiReader, instance, live, service); err != nil {
+		return fmt.Errorf("apply metrics Service: %w", err)
+	}
+	return nil
 }
 
-func (i expiryMonitoringAction) applyMonitor(ctx context.Context, objectMeta *metav1ac.ObjectMetaApplyConfiguration, serviceLabels map[string]string) error {
+func (i expiryMonitoringAction) applyMonitor(ctx context.Context, instance *rhtasv1.Tuf, objectMeta *metav1ac.ObjectMetaApplyConfiguration, serviceLabels map[string]string) error {
 	monitor, err := servicemonitor.CreateServiceMonitor(objectMeta)
 	if err != nil {
 		return err
@@ -212,7 +211,7 @@ func (i expiryMonitoringAction) applyMonitor(ctx context.Context, objectMeta *me
 	if err := servicemonitor.EnsureServiceMonitorSpec(serviceLabels, servicemonitor.ServiceMonitorEndpoint(tufConstants.ExpiryMetricsPortName))(monitor); err != nil {
 		return err
 	}
-	return i.applyMonitoringResource(ctx, monitor)
+	return i.applyMonitoringResource(ctx, instance, monitor)
 }
 
 func (i expiryMonitoringAction) applyRules(ctx context.Context, objectMeta *metav1ac.ObjectMetaApplyConfiguration, instance *rhtasv1.Tuf) error {
@@ -228,13 +227,18 @@ func (i expiryMonitoringAction) applyRules(ctx context.Context, objectMeta *meta
 			"rules": expiryRules(instance.Namespace, instance.Name, instance.ExpirationWarningWindow()),
 		}},
 	}
-	return i.applyMonitoringResource(ctx, rule)
+	return i.applyMonitoringResource(ctx, instance, rule)
 }
 
-func (i expiryMonitoringAction) applyMonitoringResource(ctx context.Context, object *unstructured.Unstructured) error {
-	_, err := kubernetes.Apply(ctx, i.Client, client.ApplyConfigurationFromUnstructured(object), object.DeepCopy())
+func (i expiryMonitoringAction) applyMonitoringResource(ctx context.Context, instance *rhtasv1.Tuf, object *unstructured.Unstructured) error {
+	live := MonitoringObject(object.GetKind())
+	live.SetName(object.GetName())
+	live.SetNamespace(object.GetNamespace())
+	err := kubernetes.ApplyOwned(ctx, i.Client, i.apiReader, instance, live, client.ApplyConfigurationFromUnstructured(object))
 	if meta.IsNoMatchError(err) {
-		// Monitoring APIs are optional. A later reconcile will retry discovery.
+		// Keep the regular discovery retry for optional APIs.
+		i.Recorder.Eventf(instance, nil, corev1.EventTypeWarning, "TufExpiryMonitoringAPIMissing", "DiscoverMonitoringAPI",
+			"TUF expiration alerting requires the %s API (monitoring.coreos.com/v1), which is unavailable.", object.GetKind())
 		return nil
 	}
 	if err != nil {

@@ -30,7 +30,6 @@ import (
 	"github.com/securesign/operator/internal/controller/predicate"
 	"github.com/securesign/operator/internal/controller/tuf/actions"
 	"github.com/securesign/operator/internal/controller/tuf/constants"
-	_ "github.com/securesign/operator/internal/controller/tuf/serviceresolver"
 	"github.com/securesign/operator/internal/controller/tuf/trustroot"
 	fipsutil "github.com/securesign/operator/internal/utils/fips"
 	"github.com/securesign/operator/internal/utils/kubernetes"
@@ -54,8 +53,9 @@ const expiryMonitoringRetryDelay = 30 * time.Second
 // tufReconciler reconciles a Tuf object
 type tufReconciler struct {
 	client.Client
-	scheme   *runtime.Scheme
-	recorder events.EventRecorder
+	scheme    *runtime.Scheme
+	recorder  events.EventRecorder
+	apiReader client.Reader
 	// monitoringWatched records whether SetupWithManager could watch the
 	// monitoring.coreos.com types. When it could not, the controller polls.
 	monitoringWatched bool
@@ -63,9 +63,10 @@ type tufReconciler struct {
 
 func NewReconciler(c client.Client, scheme *runtime.Scheme, recorder events.EventRecorder) controller.Controller {
 	return &tufReconciler{
-		Client:   kubernetes.WithFieldManager(c, kubernetes.FieldManager+"/tuf-controller"),
-		scheme:   scheme,
-		recorder: recorder,
+		Client:    kubernetes.WithFieldManager(c, kubernetes.FieldManager+"/tuf-controller"),
+		scheme:    scheme,
+		recorder:  recorder,
+		apiReader: c,
 	}
 }
 
@@ -114,7 +115,7 @@ func (r *tufReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		conditions = append(conditions, constants.RepositoryCondition)
 		return fipsutil.AppendFIPSCondition(conditions)
 	}
-	expiryMonitoring := actions.NewExpiryMonitoringAction()
+	expiryMonitoring := actions.NewExpiryMonitoringAction(r.apiReader)
 	acs := []action.Action[*rhtasv1.Tuf]{
 		transitions.NewToPendingPhaseAction[*rhtasv1.Tuf](),
 		transitions.NewEnsureConditionsAction[*rhtasv1.Tuf](conditionSupplier),
@@ -189,6 +190,7 @@ func retryExpiryMonitoring(result *action.Result) (reconcile.Result, error) {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *tufReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
 	var (
 		err error
 	)

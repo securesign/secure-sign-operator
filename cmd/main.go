@@ -122,7 +122,6 @@ func main() {
 		secureMetrics        bool
 		enableHTTP2          bool
 		metricsCertDir       string
-		tufExpiryImage       string
 	)
 
 	flag.StringVar(&pprofAddr, "pprof-address", "", "The address to expose the pprof server. Default is empty string which disables the pprof server.")
@@ -158,8 +157,6 @@ func main() {
 	utils.RelatedImageFlag("rekor-server-image", images.RekorServer, "The image used for rekor server.")
 	utils.RelatedImageFlag("backfill-redis-image", images.BackfillRedis, "The image used for backfill redis.")
 	utils.RelatedImageFlag("tuf-image", images.Tuf, "The image used for TUF.")
-	utils.StringFlagOrEnv(&tufExpiryImage, "tuf-expiry-exporter-image", string(images.TufExpiryExporter), "",
-		"The operator image used to run the TUF expiration exporter on OpenShift.")
 	utils.RelatedImageFlag("ctlog-image", images.CTLog, "The image used for ctlog.")
 	utils.RelatedImageFlag("http-server-image", images.HttpServer, "The image used to serve our cli binary's.")
 	utils.RelatedImageFlag("timestamp-authority-image", images.TimestampAuthority, "The image used for Timestamp Authority")
@@ -170,7 +167,8 @@ func main() {
 
 	klog.InitFlags(flag.CommandLine)
 	flag.Parse()
-	images.Registry.Set(images.TufExpiryExporter, tufExpiryImage)
+	// OpenShift supplies the existing operator image to the exporter through the environment.
+	images.Registry.Set(images.TufExpiryExporter, os.Getenv(string(images.TufExpiryExporter)))
 
 	ctrl.SetLogger(klog.NewKlogr())
 

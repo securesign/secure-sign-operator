@@ -11,6 +11,11 @@ import (
 func init() {
 	serviceresolver.Register(
 		func(obj *rhtasv1.Tuf) (string, error) {
-			return fmt.Sprintf("http://%s.%s.svc:%d", constants.DeploymentName, obj.Namespace, obj.Spec.Port), nil
+			return InternalURL(obj), nil
 		})
+}
+
+// InternalURL returns the address of the Service that serves the published repository.
+func InternalURL(obj *rhtasv1.Tuf) string {
+	return fmt.Sprintf("http://%s.%s.svc:%d", constants.DeploymentName, obj.Namespace, obj.Spec.Port)
 }

@@ -3,14 +3,12 @@ package actions
 import (
 	"context"
 	"fmt"
-	"strconv"
 
 	rhtasv1 "github.com/securesign/operator/api/v1"
 	"github.com/securesign/operator/internal/action"
 	"github.com/securesign/operator/internal/constants"
 	"github.com/securesign/operator/internal/controller/traits"
 	tufConstants "github.com/securesign/operator/internal/controller/tuf/constants"
-	"github.com/securesign/operator/internal/controller/tuf/expiry"
 	"github.com/securesign/operator/internal/images"
 	"github.com/securesign/operator/internal/labels"
 	"github.com/securesign/operator/internal/state"
@@ -18,7 +16,6 @@ import (
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	appsv1ac "k8s.io/client-go/applyconfigurations/apps/v1"
@@ -134,33 +131,6 @@ exec run-httpd
 				WithPersistentVolumeClaim(corev1ac.PersistentVolumeClaimVolumeSource().
 					WithClaimName(instance.Status.PvcName))).
 			WithContainers(container)
-
-		if ExpiryExporterEnabled(instance) {
-			const repositoryPath = "/tuf-repository"
-			podSpec.WithContainers(corev1ac.Container().
-				WithName(tufConstants.ExpiryMetricsName).
-				WithImage(images.Registry.Get(images.TufExpiryExporter)).
-				WithCommand("/manager").
-				WithArgs(expiry.Command, "--listen-address=:"+strconv.Itoa(tufConstants.ExpiryMetricsPort),
-					"--repository="+repositoryPath, "--instance="+instance.Name).
-				WithPorts(corev1ac.ContainerPort().
-					WithName(tufConstants.ExpiryMetricsPortName).
-					WithContainerPort(tufConstants.ExpiryMetricsPort).
-					WithProtocol(core.ProtocolTCP)).
-				WithSecurityContext(traits.SSAContainerSecurityContext().WithReadOnlyRootFilesystem(true)).
-				WithResources(corev1ac.ResourceRequirements().
-					WithRequests(core.ResourceList{
-						core.ResourceCPU:    resource.MustParse("5m"),
-						core.ResourceMemory: resource.MustParse("32Mi"),
-					}).
-					WithLimits(core.ResourceList{
-						core.ResourceMemory: resource.MustParse("128Mi"),
-					})).
-				WithVolumeMounts(corev1ac.VolumeMount().
-					WithName(tufConstants.VolumeName).
-					WithMountPath(repositoryPath).
-					WithReadOnly(true)))
-		}
 
 		dp.
 			WithSpec(appsv1ac.DeploymentSpec().

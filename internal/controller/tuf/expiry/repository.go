@@ -2,14 +2,15 @@ package expiry
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
-	"io/fs"
 	"path"
 	"strconv"
 	"time"
@@ -61,31 +62,33 @@ type deadlines struct {
 	certificates map[certificate]time.Time
 }
 
-func readDeadlines(repo fs.FS, now time.Time) (deadlines, error) {
-	root, rootData, err := readMetadata(repo, rootRole, rootRole+".json", reference{})
+type readRepositoryFile func(ctx context.Context, name string) ([]byte, error)
+
+func readDeadlines(ctx context.Context, readFile readRepositoryFile, now time.Time) (deadlines, error) {
+	root, rootData, err := readMetadata(ctx, readFile, rootRole, rootRole+".json", reference{})
 	if err != nil {
 		return deadlines{}, err
 	}
-	timestamp, timestampData, err := readMetadata(repo, timestampRole, timestampRole+".json", reference{})
+	timestamp, timestampData, err := readMetadata(ctx, readFile, timestampRole, timestampRole+".json", reference{})
 	if err != nil {
 		return deadlines{}, err
 	}
-	snapshot, err := readReferencedMetadata(repo, snapshotRole, timestamp, root.ConsistentSnapshot)
+	snapshot, err := readReferencedMetadata(ctx, readFile, snapshotRole, timestamp, root.ConsistentSnapshot)
 	if err != nil {
 		return deadlines{}, err
 	}
-	targets, err := readReferencedMetadata(repo, targetsRole, snapshot, root.ConsistentSnapshot)
+	targets, err := readReferencedMetadata(ctx, readFile, targetsRole, snapshot, root.ConsistentSnapshot)
 	if err != nil {
 		return deadlines{}, err
 	}
-	certs, certErr := readCertificates(repo, targets, root.ConsistentSnapshot, now)
+	certs, certErr := readCertificates(ctx, readFile, targets, root.ConsistentSnapshot, now)
 
 	// Legacy publication can replace files in place. Discard a mixed read and
 	// let the next scrape collect the newly published view.
-	if err := checkUnchanged(repo, timestampRole+".json", timestampData); err != nil {
+	if err := checkUnchanged(ctx, readFile, timestampRole+".json", timestampData); err != nil {
 		return deadlines{}, err
 	}
-	if err := checkUnchanged(repo, rootRole+".json", rootData); err != nil {
+	if err := checkUnchanged(ctx, readFile, rootRole+".json", rootData); err != nil {
 		return deadlines{}, err
 	}
 	return deadlines{
@@ -99,7 +102,7 @@ func readDeadlines(repo fs.FS, now time.Time) (deadlines, error) {
 	}, certErr
 }
 
-func readReferencedMetadata(repo fs.FS, role string, parent metadata, consistent bool) (metadata, error) {
+func readReferencedMetadata(ctx context.Context, readFile readRepositoryFile, role string, parent metadata, consistent bool) (metadata, error) {
 	name := role + ".json"
 	ref := parent.Meta[name]
 	if ref.Version <= 0 {
@@ -108,12 +111,12 @@ func readReferencedMetadata(repo fs.FS, role string, parent metadata, consistent
 	if consistent {
 		name = strconv.FormatInt(ref.Version, 10) + "." + name
 	}
-	signed, _, err := readMetadata(repo, role, name, ref)
+	signed, _, err := readMetadata(ctx, readFile, role, name, ref)
 	return signed, err
 }
 
-func readMetadata(repo fs.FS, role, name string, ref reference) (metadata, []byte, error) {
-	data, err := fs.ReadFile(repo, name)
+func readMetadata(ctx context.Context, readFile readRepositoryFile, role, name string, ref reference) (metadata, []byte, error) {
+	data, err := readFile(ctx, name)
 	if err != nil {
 		return metadata{}, nil, fmt.Errorf("read %s: %w", name, err)
 	}
@@ -136,8 +139,8 @@ func readMetadata(repo fs.FS, role, name string, ref reference) (metadata, []byt
 	return signed, data, nil
 }
 
-func checkUnchanged(repo fs.FS, name string, earlier []byte) error {
-	current, err := fs.ReadFile(repo, name)
+func checkUnchanged(ctx context.Context, readFile readRepositoryFile, name string, earlier []byte) error {
+	current, err := readFile(ctx, name)
 	if err != nil {
 		return fmt.Errorf("recheck %s: %w", name, err)
 	}
@@ -170,7 +173,7 @@ func (ref reference) verify(data []byte) error {
 	return nil
 }
 
-func readCertificates(repo fs.FS, targets metadata, consistent bool, now time.Time) (map[certificate]time.Time, error) {
+func readCertificates(ctx context.Context, readFile readRepositoryFile, targets metadata, consistent bool, now time.Time) (map[certificate]time.Time, error) {
 	ref, ok := targets.Targets[trustedRoot]
 	if !ok {
 		// An initialized repository can have no Sigstore targets yet.
@@ -190,7 +193,7 @@ func readCertificates(repo fs.FS, targets metadata, consistent bool, now time.Ti
 		}
 		name = digest + "." + name
 	}
-	data, err := fs.ReadFile(repo, path.Join("targets", name))
+	data, err := readFile(ctx, path.Join("targets", name))
 	if err != nil {
 		return nil, fmt.Errorf("read published %s: %w", trustedRoot, err)
 	}
@@ -220,14 +223,56 @@ func collectCertificates(certs map[certificate]time.Time, component string, auth
 			failures = append(failures, fmt.Errorf("%s authority %d has an empty certificate chain", component, index))
 		}
 		for _, raw := range ca.CertChain.Certificates {
-			cert, err := x509.ParseCertificate(raw.RawBytes)
+			parsed, err := parsePublishedCertificates(raw.RawBytes)
 			if err != nil {
 				failures = append(failures, fmt.Errorf("decode %s authority %d certificate: %w", component, index, err))
-				continue
 			}
-			sum := sha256.Sum256(cert.Raw)
-			certs[certificate{component, hex.EncodeToString(sum[:]), cert.Subject.CommonName}] = cert.NotAfter
+			for _, cert := range parsed {
+				sum := sha256.Sum256(cert.Raw)
+				certs[certificate{component, hex.EncodeToString(sum[:]), cert.Subject.CommonName}] = cert.NotAfter
+			}
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// parsePublishedCertificates accepts canonical DER and the PEM chains found in
+// legacy published trust bundles. Valid certificates are returned with any parse errors.
+func parsePublishedCertificates(data []byte) ([]*x509.Certificate, error) {
+	const beginPEM = "-----BEGIN "
+	remaining := bytes.TrimSpace(data)
+	if !bytes.HasPrefix(remaining, []byte(beginPEM)) {
+		cert, err := x509.ParseCertificate(data)
+		if err != nil {
+			return nil, err
+		}
+		return []*x509.Certificate{cert}, nil
+	}
+
+	var certificates []*x509.Certificate
+	var failures []error
+	for len(remaining) > 0 {
+		block, rest := pem.Decode(remaining)
+		if block == nil {
+			failures = append(failures, errors.New("invalid certificate PEM data"))
+			break
+		}
+		// pem.Decode can skip malformed blocks while looking for a valid one.
+		consumed := remaining[:len(remaining)-len(rest)]
+		if !bytes.HasPrefix(consumed, []byte(beginPEM)) || bytes.Contains(consumed, []byte("\n"+beginPEM)) {
+			failures = append(failures, errors.New("skipped malformed certificate PEM data"))
+		}
+		remaining = bytes.TrimSpace(rest)
+		if block.Type != "CERTIFICATE" {
+			failures = append(failures, fmt.Errorf("unexpected PEM block %q in certificate chain", block.Type))
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		certificates = append(certificates, cert)
+	}
+	return certificates, errors.Join(failures...)
 }

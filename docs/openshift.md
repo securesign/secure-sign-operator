@@ -57,20 +57,20 @@ The operator pod should be `1/1 Running`. Prometheus scraping is configured auto
 
 ## Monitor TUF expiration
 
-The operator creates a `tuf-expiry-metrics` Service, ServiceMonitor, and PrometheusRule in the same namespace as TUF. Enable [OpenShift user workload monitoring](https://docs.redhat.com/en/documentation/monitoring_stack_for_red_hat_openshift/4.20/html/configuring_user_workload_monitoring/preparing-to-configure-the-monitoring-stack-uwm) for that namespace. Configure an [Alertmanager receiver](https://docs.redhat.com/en/documentation/monitoring_stack_for_red_hat_openshift/4.20/html/configuring_user_workload_monitoring/configuring-alerts-and-notifications-uwm) to receive notifications outside the OpenShift console.
+The operator creates a `tuf-expiry-exporter` Deployment and a `tuf-expiry-metrics` Service, ServiceMonitor, and PrometheusRule in the same namespace as TUF. Enable [OpenShift user workload monitoring](https://docs.redhat.com/en/documentation/monitoring_stack_for_red_hat_openshift/4.20/html/configuring_user_workload_monitoring/preparing-to-configure-the-monitoring-stack-uwm) for that namespace. Configure an [Alertmanager receiver](https://docs.redhat.com/en/documentation/monitoring_stack_for_red_hat_openshift/4.20/html/configuring_user_workload_monitoring/configuring-alerts-and-notifications-uwm) to receive notifications outside the OpenShift console.
 
 | Alert | When it fires | What to check |
 |---|---|---|
 | `RHTASTUFExpiring` | A published metadata role or an active Fulcio or TSA certificate expires within the warning window, 30 days by default. It resolves when `RHTASTUFExpired` starts firing, five minutes after the deadline. | Schedule a metadata refresh or certificate rotation for the reported instance. |
 | `RHTASTUFExpired` | A published metadata role or an active Fulcio or TSA certificate has expired. | Refresh the metadata or rotate the affected certificate chain. |
-| `RHTASTUFExpirationMonitoringUnavailable` | OpenShift cannot scrape expiration metrics, or the exporter cannot read the published repository. | Check the scrape target and the `tuf-expiry-metrics` container logs. |
+| `RHTASTUFExpirationMonitoringUnavailable` | OpenShift cannot scrape expiration metrics, or the exporter cannot read the published repository. | Check the scrape target and the `tuf-expiry-exporter` Deployment and logs. |
 
 If the exporter cannot read consistent metadata, it publishes no expiration
 dates for that instance, so the expiry alerts for that instance resolve. Treat
 `RHTASTUFExpirationMonitoringUnavailable` as a reason to check expiration
-manually. The `tuf-expiry-metrics` container logs its instance, repository
-path, and listen address at startup and each read error afterwards. It keeps
-running after errors so that a monitoring problem cannot stop TUF serving.
+manually. The exporter logs its instance, repository URL, and listen address
+at startup and logs read errors. It reads through the internal TUF Service.
+TUF serving continues independently of the exporter.
 
 Certificate alerts name the subject common name and the SHA-256 fingerprint,
 because one chain contributes a separate alert for each of its certificates.
@@ -91,7 +91,7 @@ spec:
     # Shorten the warning for roles that are refreshed more often than monthly.
     expirationWarning: 168h
     metrics:
-      # false also removes the exporter sidecar and the metrics Service,
+      # false also removes the exporter Deployment and the metrics Service,
       # and turns off alerting whatever serviceMonitor says.
       enabled: true
     serviceMonitor:
@@ -99,9 +99,9 @@ spec:
       enabled: true
 ```
 
-Turning a switch off deletes only the resources the operator owns. A
-`tuf-expiry-metrics` Service, ServiceMonitor, or PrometheusRule that belongs to
-something else, or that is paused, is left in place.
+Turning a switch off removes the affected resources that the Tuf owns. Resources with reconciliation paused remain in place.
+
+If a resource with one of these names already exists and the Tuf does not control it, the operator preserves it and emits a `TufExpiryMonitoringFailed` warning on the Tuf resource. TUF keeps serving.
 
 The operator owns the generated resources and restores its own fields, so
 edits to the `tuf-expiry-metrics` PrometheusRule are overwritten on the next
@@ -119,6 +119,8 @@ With alerting enabled, deleting a generated ServiceMonitor or PrometheusRule
 triggers reconciliation if the operator found both monitoring APIs at startup.
 If either API was unavailable at startup, the operator checks for missing
 resources on a ten-minute interval until it restarts.
+
+When alerting is enabled and either monitoring API is missing, a `TufExpiryMonitoringAPIMissing` warning on the Tuf resource names the missing API.
 
 ## Uninstall
 

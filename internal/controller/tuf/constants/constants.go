@@ -13,6 +13,7 @@ const (
 	VolumeName          = "repository"
 	RepositoryCondition = "repository"
 
+	ExpiryExporterName    = "tuf-expiry-exporter"
 	ExpiryMetricsName     = "tuf-expiry-metrics"
 	ExpiryMetricsPort     = 9090
 	ExpiryMetricsPortName = "metrics"

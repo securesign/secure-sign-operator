@@ -29,9 +29,12 @@ import (
 	"github.com/onsi/gomega/matchers"
 	routev1 "github.com/openshift/api/route/v1"
 	rhtasv1 "github.com/securesign/operator/api/v1"
+	"github.com/securesign/operator/internal/annotations"
 	"github.com/securesign/operator/test/e2e/support"
+	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -296,6 +299,66 @@ var _ = Describe("Securesign install with certificate generation", Ordered, func
 				}
 			}).Should(Succeed())
 		})
+
+		DescribeTable("keeps serving TUF while its expiration exporter is unavailable",
+			func(ctx SpecContext, configure func(*v1.Container), waitingReason string) {
+				if !testSupportKubernetes.IsRemoteClusterOpenshift() {
+					Skip("TUF expiration alerting is installed by the OpenShift manifests")
+				}
+				key := client.ObjectKey{Namespace: namespace.Name, Name: constants.ExpiryExporterName}
+				original := &appsv1.Deployment{}
+				Eventually(func(g Gomega) {
+					g.Expect(cli.Get(ctx, key, original)).To(Succeed())
+					g.Expect(original.Status.ReadyReplicas).To(Equal(int32(1)))
+				}).Should(Succeed())
+				Expect(original.Spec.Template.Spec.Containers).To(HaveLen(1))
+
+				DeferCleanup(func(ctx SpecContext) {
+					live := &appsv1.Deployment{}
+					Expect(cli.Get(ctx, key, live)).To(Succeed())
+					previous := live.DeepCopy()
+					live.Annotations = original.Annotations
+					live.Spec = original.Spec
+					Expect(cli.Patch(ctx, live, client.MergeFrom(previous))).To(Succeed())
+				})
+
+				broken := original.DeepCopy()
+				metav1.SetMetaDataAnnotation(&broken.ObjectMeta, annotations.PausedReconciliation, "true")
+				broken.Spec.Strategy = appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
+				configure(&broken.Spec.Template.Spec.Containers[0])
+				Expect(cli.Patch(ctx, broken, client.MergeFrom(original))).To(Succeed())
+
+				restConfig, err := config.GetConfig()
+				Expect(err).NotTo(HaveOccurred())
+				api, err := kubernetes.NewForConfig(restConfig)
+				Expect(err).NotTo(HaveOccurred())
+				Eventually(func(g Gomega) {
+					live := &appsv1.Deployment{}
+					g.Expect(cli.Get(ctx, key, live)).To(Succeed())
+					g.Expect(live.Status.ObservedGeneration).To(Equal(broken.Generation))
+					g.Expect(live.Status.ReadyReplicas).To(BeZero())
+					pods := &v1.PodList{}
+					g.Expect(cli.List(ctx, pods, client.InNamespace(key.Namespace),
+						client.MatchingLabels(original.Spec.Selector.MatchLabels))).To(Succeed())
+					g.Expect(pods.Items).To(HaveLen(1))
+					g.Expect(pods.Items[0].Status.ContainerStatuses).To(HaveLen(1))
+					g.Expect(pods.Items[0].Status.ContainerStatuses[0].State.Waiting).
+						To(HaveValue(HaveField("Reason", waitingReason)))
+
+					root, err := api.CoreV1().Services(namespace.Name).
+						ProxyGet("http", constants.DeploymentName, constants.PortName, "/root.json", nil).DoRaw(ctx)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(string(root)).To(ContainSubstring(`"signed"`))
+				}).Should(Succeed())
+			},
+			Entry("when the image is unavailable", func(container *v1.Container) {
+				container.Image = "localhost/rhtas-expiry-exporter-test:unavailable"
+				container.ImagePullPolicy = v1.PullNever
+			}, "ErrImageNeverPull"),
+			Entry("when the process crashes", func(container *v1.Container) {
+				container.Args = []string{expiry.Command, "--invalid-test-flag"}
+			}, "CrashLoopBackOff"),
+		)
 
 		It("All other components are running", func(ctx SpecContext) {
 			tas.VerifyAllComponents(ctx, cli, s, !fipsEnabled, true)

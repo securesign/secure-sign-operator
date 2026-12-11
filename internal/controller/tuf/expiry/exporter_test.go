@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"io/fs"
 	"math/big"
 	"net"
@@ -40,7 +41,7 @@ func TestMetricsReadCurrentPublication(t *testing.T) {
 	repo := repositoryFixture(t, true, past, bundle)
 	repo["99.targets.json"] = &fstest.MapFile{Data: []byte("not part of the current publication")}
 	repo["99.root.json"] = &fstest.MapFile{Data: []byte("not the current root alias")}
-	handler := metricsHandler(repo, "example")
+	handler := metricsHandler(filesystemRepository(repo), "example")
 
 	body := scrape(t, handler)
 	if !strings.Contains(body, CollectionMetric+`{rhtas_instance="example"} 1`) {
@@ -73,12 +74,62 @@ func TestMetricsReadCurrentPublication(t *testing.T) {
 	}
 }
 
+func TestMetricsReadLegacyPEMCertificates(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	expirations := []time.Time{now.Add(time.Hour), now.Add(2 * time.Hour)}
+	first := newAuthority(t, expirations[0]).CertChain.Certificates[0]
+	second := newAuthority(t, expirations[1]).CertChain.Certificates[0]
+	firstPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: first.RawBytes}))
+	secondPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: second.RawBytes}))
+	badCertificate := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("invalid DER")}))
+
+	for _, tc := range []struct {
+		name      string
+		authority string
+		component string
+		chain     string
+		success   string
+	}{
+		{"Fulcio PEM chain", "certificateAuthorities", "fulcio", firstPEM + "\n" + secondPEM, "1"},
+		{"TSA PEM chain", "timestampAuthorities", "tsa", firstPEM + secondPEM, "1"},
+		{"TSA with invalid DER in PEM", "timestampAuthorities", "tsa", firstPEM + badCertificate + secondPEM, "0"},
+		{"TSA with an incomplete PEM block", "timestampAuthorities", "tsa",
+			firstPEM + "-----BEGIN CERTIFICATE-----\nbad\n" + secondPEM, "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Publish the first certificate again as DER to verify that the
+			// two encodings yield the same fingerprint and deduplicate.
+			var chain authority
+			legacy := first
+			legacy.RawBytes = []byte(tc.chain)
+			chain.CertChain.Certificates = append(chain.CertChain.Certificates, legacy, first)
+			repo := repositoryFixture(t, false, now, map[string][]authority{tc.authority: {chain}})
+			body := scrape(t, metricsHandler(filesystemRepository(repo), "example"))
+
+			if !strings.Contains(body, CollectionMetric+`{rhtas_instance="example"} `+tc.success) ||
+				strings.Count(body, `kind="metadata"`) != 4 ||
+				strings.Count(body, `kind="certificate"`) != 2 {
+				t.Fatalf("unexpected metrics:\n%s", body)
+			}
+			for index, raw := range [][]byte{first.RawBytes, second.RawBytes} {
+				digest := sha256.Sum256(raw)
+				want := `certificate="` + hex.EncodeToString(digest[:]) + `",common_name="test authority",component="` +
+					tc.component + `",kind="certificate",rhtas_instance="example",role=""} ` +
+					strconv.FormatFloat(float64(expirations[index].Unix()), 'g', -1, 64)
+				if !strings.Contains(body, want) {
+					t.Errorf("missing certificate matching %s:\n%s", want, body)
+				}
+			}
+		})
+	}
+}
+
 func TestMetricsReportInconsistentPublication(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	repo := repositoryFixture(t, true, now, nil)
 	repo["7.snapshot.json"].Data[0] = ' '
 
-	body := scrape(t, metricsHandler(repo, "example"))
+	body := scrape(t, metricsHandler(filesystemRepository(repo), "example"))
 	if !strings.Contains(body, CollectionMetric+`{rhtas_instance="example"} 0`) ||
 		strings.Contains(body, `kind="metadata"`) {
 		t.Fatalf("scrape reported a mixed publication:\n%s", body)
@@ -90,7 +141,7 @@ type panickingFS struct{}
 func (panickingFS) Open(string) (fs.File, error) { panic("broken repository reader") }
 
 func TestMetricsReportPanicAsCollectionFailure(t *testing.T) {
-	body := scrape(t, metricsHandler(panickingFS{}, "example"))
+	body := scrape(t, metricsHandler(filesystemRepository(panickingFS{}), "example"))
 	if !strings.Contains(body, CollectionMetric+`{rhtas_instance="example"} 0`) ||
 		strings.Contains(body, ExpirationMetric+"{") {
 		t.Fatalf("scrape did not report the panic as a collection failure:\n%s", body)
@@ -103,7 +154,7 @@ func TestServeRetriesWhenAddressIsBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 	address := busy.Addr().String()
-	server := &http.Server{Addr: address, Handler: metricsHandler(panickingFS{}, "example"), ReadHeaderTimeout: time.Second}
+	server := &http.Server{Addr: address, Handler: metricsHandler(filesystemRepository(panickingFS{}), "example"), ReadHeaderTimeout: time.Second}
 	done := make(chan struct{})
 	go func() {
 		serve(server, 10*time.Millisecond, 50*time.Millisecond)
@@ -143,7 +194,7 @@ func TestReadDeadlinesReportsMetadataWhenCertificateTargetIsMissing(t *testing.T
 	repo := repositoryFixture(t, false, now, map[string][]authority{"timestampAuthorities": {newAuthority(t, now)}})
 	delete(repo, "targets/trusted_root.json")
 
-	report, err := readDeadlines(repo, now)
+	report, err := readDeadlines(t.Context(), filesystemRepository(repo), now)
 	if err == nil || len(report.roles) != 4 || len(report.certificates) != 0 {
 		t.Fatalf("got %+v and %v, want the four metadata deadlines and a certificate read error", report, err)
 	}
