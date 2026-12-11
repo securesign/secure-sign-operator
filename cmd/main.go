@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"path/filepath"
 	"time"
 
 	appconfig "github.com/securesign/operator/internal/config"
@@ -261,6 +262,24 @@ func main() {
 	setupController("tuf", tuf.NewReconciler, mgr)
 	setupController("ctlog", ctlog.NewReconciler, mgr)
 	setupController("tsa", tsa.NewReconciler, mgr)
+	webhookCertDir := filepath.Join(os.TempDir(), "k8s-webhook-server", "serving-certs")
+	if _, err := os.Stat(filepath.Join(webhookCertDir, "tls.crt")); err == nil {
+		setupLog.Info("webhook TLS certs found, registering validating webhooks")
+		for name, setup := range map[string]func(ctrl.Manager) error{
+			"Fulcio":             rhtasv1alpha1.SetupFulcioWebhookWithManager,
+			"Rekor":              rhtasv1alpha1.SetupRekorWebhookWithManager,
+			"CTlog":              rhtasv1alpha1.SetupCTlogWebhookWithManager,
+			"Trillian":           rhtasv1alpha1.SetupTrillianWebhookWithManager,
+			"TimestampAuthority": rhtasv1alpha1.SetupTimestampAuthorityWebhookWithManager,
+		} {
+			if err := setup(mgr); err != nil {
+				setupLog.Error(err, "unable to create webhook", "webhook", name)
+				os.Exit(1)
+			}
+		}
+	} else {
+		setupLog.Info("webhook TLS certs not found, skipping validating webhook registration")
+	}
 	//+kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
