@@ -255,7 +255,7 @@ ENVTEST_VERSION ?= release-0.20
 GOLANGCI_LINT_VERSION ?= v2.13.2
 CONVERSION_GEN_VERSION ?= v0.36.1
 # renovate: datasource=go depName=github.com/google/certificate-transparency-go
-CTFE_CONFIGPB_VERSION ?= v1.4.0
+CTFE_CONFIGPB_VERSION ?= v1.5.0
 
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
