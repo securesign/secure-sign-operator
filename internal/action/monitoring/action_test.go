@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
@@ -31,6 +32,7 @@ const (
 	testCondition      = "TestCondition"
 	testNamespace      = "test-ns"
 	testInstanceName   = "test-instance"
+	testInstanceUID    = "test-instance-uid"
 	testFieldManager   = kubernetes.FieldManager + "/test-controller"
 )
 
@@ -47,7 +49,7 @@ func (c testConfig) TLS(*rhtasv1.Fulcio) rhtasv1.TLS { return c.tls }
 func newTestInstance(conditions ...metav1.Condition) *rhtasv1.Fulcio {
 	instance := &rhtasv1.Fulcio{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: testInstanceName, Namespace: testNamespace, Generation: 1,
+			Name: testInstanceName, Namespace: testNamespace, Generation: 1, UID: testInstanceUID,
 		},
 	}
 	for _, c := range conditions {
@@ -82,6 +84,19 @@ func existingSM() *unstructured.Unstructured {
 	sm.SetName(testServiceMonitor)
 	sm.SetNamespace(testNamespace)
 	return sm
+}
+
+func controlledSM(uid types.UID) *unstructured.Unstructured {
+	sm := existingSM()
+	sm.SetLabels(labels.For(testComponent, testMonitoringRole, testInstanceName))
+	sm.SetOwnerReferences([]metav1.OwnerReference{{
+		APIVersion: rhtasv1.GroupVersion.String(), Kind: "Fulcio", Name: testInstanceName, UID: uid, Controller: ptr.To(true),
+	}})
+	return sm
+}
+
+func ownedSM() *unstructured.Unstructured {
+	return controlledSM(testInstanceUID)
 }
 
 func getServiceMonitor(ctx context.Context, g Gomega, cli client.Client) *unstructured.Unstructured {
@@ -319,7 +334,7 @@ func TestHandle(t *testing.T) {
 		},
 		{
 			name: "disabled — deletes existing SM",
-			env:  env{enabled: false, objects: []client.Object{existingSM()}},
+			env:  env{enabled: false, objects: []client.Object{ownedSM()}},
 			want: want{
 				result: testAction.Continue(),
 				verify: func(ctx context.Context, g Gomega, _ *rhtasv1.Fulcio, cli client.WithWatch) {
@@ -327,6 +342,26 @@ func TestHandle(t *testing.T) {
 					sm.SetGroupVersionKind(smGVK)
 					err := cli.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testServiceMonitor}, sm)
 					g.Expect(err).To(HaveOccurred())
+				},
+			},
+		},
+		{
+			name: "disabled — keeps SM not owned by the instance",
+			env:  env{enabled: false, objects: []client.Object{existingSM()}},
+			want: want{
+				result: testAction.Continue(),
+				verify: func(ctx context.Context, g Gomega, _ *rhtasv1.Fulcio, cli client.WithWatch) {
+					getServiceMonitor(ctx, g, cli)
+				},
+			},
+		},
+		{
+			name: "disabled — keeps SM controlled by a previous instance with the same name",
+			env:  env{enabled: false, objects: []client.Object{controlledSM("previous-uid")}},
+			want: want{
+				result: testAction.Continue(),
+				verify: func(ctx context.Context, g Gomega, _ *rhtasv1.Fulcio, cli client.WithWatch) {
+					getServiceMonitor(ctx, g, cli)
 				},
 			},
 		},
@@ -381,6 +416,7 @@ func TestHandle(t *testing.T) {
 			name: "delete failure — retriable error",
 			env: env{
 				enabled: false,
+				objects: []client.Object{ownedSM()},
 				intercept: interceptor.Funcs{
 					Delete: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.DeleteOption) error {
 						return fmt.Errorf("forbidden")
@@ -519,7 +555,7 @@ func TestHandleOwnerReferenceError(t *testing.T) {
 				g.Expect(result).To(BeNil())
 			}
 			g.Expect(applyCalled).To(BeFalse())
-			g.Expect(deleteCalled).To(Equal(!enabled))
+			g.Expect(deleteCalled).To(BeFalse())
 		})
 	}
 }
