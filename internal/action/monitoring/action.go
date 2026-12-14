@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -58,7 +59,16 @@ func (a *monitoringAction[T]) Handle(ctx context.Context, instance T) *action.Re
 	sm := kubernetes.CreateServiceMonitor(instance.GetNamespace(), a.serviceMonitorName)
 
 	if !a.cfg.IsEnabled(instance) {
-		if err := a.Client.Delete(ctx, sm); err != nil {
+		if err := a.Client.Get(ctx, client.ObjectKeyFromObject(sm), sm); err != nil {
+			if client.IgnoreNotFound(err) == nil || meta.IsNoMatchError(err) {
+				return a.Continue()
+			}
+			return a.handleError(ctx, fmt.Errorf("%w: %w", ErrServiceMonitorDelete, err), instance)
+		}
+		if !metav1.IsControlledBy(sm, instance) {
+			return a.Continue()
+		}
+		if err := a.Client.Delete(ctx, sm, client.Preconditions{UID: ptr.To(sm.GetUID())}); err != nil {
 			if client.IgnoreNotFound(err) == nil || meta.IsNoMatchError(err) {
 				return a.Continue()
 			}
