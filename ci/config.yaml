@@ -12,9 +12,13 @@ nodes:
     - containerPort: 80
       hostPort: 80
       protocol: TCP
+      # bind loopback only: wildcard 0.0.0.0:443 conflicts with the
+      # runner's outbound-proxy (127.0.0.2:443), actions/runner-images#15496
+      listenAddress: "127.0.0.1"
     - containerPort: 443
       hostPort: 443
       protocol: TCP
+      listenAddress: "127.0.0.1"
   extraMounts:
     - containerPath: /var/lib/kubelet/config.json
       # this is the path in gh action where the config is saved
