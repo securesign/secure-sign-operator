@@ -86,24 +86,35 @@ func (i tufAction) Handle(ctx context.Context, instance *rhtasv1.Securesign) *ac
 }
 
 func (i tufAction) CopyStatus(ctx context.Context, object *rhtasv1.Tuf, instance *rhtasv1.Securesign) *action.Result {
-	objectStatus := meta.FindStatusCondition(object.Status.Conditions, constants.ReadyCondition)
-	if objectStatus == nil {
-		// not initialized yet, wait for update
+	status := meta.FindStatusCondition(object.Status.Conditions, constants.ReadyCondition)
+	if status == nil {
 		return i.Continue()
 	}
 
-	switch {
-	case !meta.IsStatusConditionPresentAndEqual(instance.Status.Conditions, TufCondition, objectStatus.Status):
-		meta.SetStatusCondition(&instance.Status.Conditions, v1.Condition{
-			Type:   TufCondition,
-			Status: objectStatus.Status,
-			Reason: objectStatus.Reason,
-		})
-	case instance.Status.TufStatus.URL != object.Status.URL:
-		instance.Status.TufStatus.URL = object.Status.URL
-	default:
+	if status.Status == v1.ConditionTrue {
+		synced := meta.FindStatusCondition(object.Status.Conditions, tufConstants.TrustRootSynced)
+		switch {
+		case synced == nil || (synced.Status == v1.ConditionTrue && synced.ObservedGeneration != object.Generation):
+			status = &v1.Condition{
+				Status:  v1.ConditionUnknown,
+				Reason:  state.Pending.String(),
+				Message: "Waiting for TUF trust root synchronization",
+			}
+		case synced.Status != v1.ConditionTrue:
+			status = synced
+		}
+	}
+
+	changed := meta.SetStatusCondition(&instance.Status.Conditions, v1.Condition{
+		Type:    TufCondition,
+		Status:  status.Status,
+		Reason:  status.Reason,
+		Message: status.Message,
+	})
+	if !changed && instance.Status.TufStatus.URL == object.Status.URL {
 		return i.Continue()
 	}
 
+	instance.Status.TufStatus.URL = object.Status.URL
 	return i.ReturnOnChange(i.PersistStatus)(ctx, instance)
 }

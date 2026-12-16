@@ -20,7 +20,6 @@ import (
 	"context"
 	_ "embed"
 	"reflect"
-	"strconv"
 	"time"
 
 	"github.com/securesign/operator/internal/apis"
@@ -106,18 +105,24 @@ var _ = Describe("TUF controller", func() {
 							Host:    "tuf.localhost",
 							Enabled: ptr.To(true),
 						},
-						Port: 8181,
-						// Fulcio uses an explicit URL, issuer, and Secret. Rekor and CTlog use named refs.
+						Port:             8181,
+						RootKeySecretRef: &rhtasv1.LocalObjectReference{Name: "tuf-root-keys"},
+						// Fulcio via secretRef + URL, Rekor/CTlog via explicit refs.
+						// Component readiness no longer gates Creating; trust-root sync
+						// runs after Ready via TrustRootSynced.
 						Fulcio: []rhtasv1.TrustRootBindingWithOIDC{
 							{
 								TrustRootBinding: rhtasv1.TrustRootBinding{
-									ServiceReference: rhtasv1.ServiceReference{URL: "https://fulcio.example.com"},
+									ServiceReference: rhtasv1.ServiceReference{
+										URL: "https://fulcio.example.com",
+									},
 									SecretRef: &rhtasv1.SecretKeySelector{
 										LocalObjectReference: rhtasv1.LocalObjectReference{
 											Name: "fulcio-pub-key",
 										},
 										Key: "cert",
 									},
+									TargetName: rhtasv1.TufKeyFulcio,
 								},
 								OIDCIssuers: []string{"https://oidc.example.com"},
 							},
@@ -127,6 +132,7 @@ var _ = Describe("TUF controller", func() {
 								ServiceReference: rhtasv1.ServiceReference{
 									Ref: &rhtasv1.ServiceReferenceRef{Name: "rekor-test", Namespace: TufNamespace},
 								},
+								TargetName: rhtasv1.TufKeyRekor,
 							},
 						},
 						Ctlog: []rhtasv1.TrustRootBinding{
@@ -134,6 +140,7 @@ var _ = Describe("TUF controller", func() {
 								ServiceReference: rhtasv1.ServiceReference{
 									Ref: &rhtasv1.ServiceReferenceRef{Name: "ctlog-test", Namespace: TufNamespace},
 								},
+								TargetName: rhtasv1.TufKeyCTFE,
 							},
 						},
 					},
@@ -160,76 +167,8 @@ var _ = Describe("TUF controller", func() {
 				return meta.IsStatusConditionPresentAndEqual(found.Status.Conditions, constants.ReadyCondition, metav1.ConditionFalse)
 			}).WithContext(ctx).Should(BeTrue())
 
-			By("Pending phase until Rekor/Ctlog/Fulcio are all resolved")
-			found := &rhtasv1.Tuf{}
-			Eventually(func(g Gomega, ctx context.Context) string {
-				g.Expect(suite.Client().Get(ctx, typeNamespaceName, found)).Should(Succeed())
-				cond := meta.FindStatusCondition(found.Status.Conditions, constants.ReadyCondition)
-				g.Expect(cond).ToNot(BeNil())
-				return cond.Reason
-			}).WithContext(ctx).Should(Equal(state.Pending.String()))
-
-			By("Creating the referenced CTlog and Rekor resources")
-			componentObjects := []apis.AddressableConditionAware{
-				&rhtasv1.CTlog{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "ctlog-test",
-						Namespace: typeNamespaceName.Namespace,
-					},
-					Spec: rhtasv1.CTlogSpec{
-						Logs: []rhtasv1.CTLogConfig{
-							{
-								Prefix: "log",
-								Active: ptr.To(true),
-								Signer: &rhtasv1.CTlogSigner{Type: "file"},
-							},
-						},
-					},
-				},
-				&rhtasv1.Rekor{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "rekor-test",
-						Namespace: typeNamespaceName.Namespace,
-					},
-				},
-			}
-			for _, component := range componentObjects {
-				Expect(suite.Client().Create(ctx, component)).To(Succeed())
-			}
-
-			By("Still pending: component instances exist but aren't Ready yet")
-			Eventually(func(g Gomega, ctx context.Context) string {
-				g.Expect(suite.Client().Get(ctx, typeNamespaceName, found)).Should(Succeed())
-				cond := meta.FindStatusCondition(found.Status.Conditions, constants.ReadyCondition)
-				g.Expect(cond).ToNot(BeNil())
-				return cond.Reason
-			}).WithContext(ctx).Should(Equal(state.Pending.String()))
-
-			By("Marking the referenced CTlog and Rekor resources Ready")
-			for i, component := range componentObjects {
-				Expect(setStatusURL(component, "https://example.com/"+strconv.Itoa(i))).To(BeTrue())
-				switch c := component.(type) {
-				case *rhtasv1.CTlog:
-					c.Status.Logs = []rhtasv1.CTlogLogStatus{
-						{
-							Prefix:    "test-log",
-							Active:    true,
-							PublicKey: tufTestPublicKeyPEM,
-						},
-					}
-				case *rhtasv1.Rekor:
-					c.Status.PublicKey = tufTestPublicKeyPEM
-				}
-				component.SetCondition(metav1.Condition{
-					Type:    constants.ReadyCondition,
-					Status:  metav1.ConditionTrue,
-					Reason:  state.Ready.String(),
-					Message: "Component is ready",
-				})
-				Expect(suite.Client().Status().Update(ctx, component)).To(Succeed())
-			}
-
 			By("Waiting until Tuf init job is created")
+			found := &rhtasv1.Tuf{}
 			Eventually(func(g Gomega, ctx context.Context) string {
 				g.Expect(suite.Client().Get(ctx, typeNamespaceName, found)).Should(Succeed())
 				return found.Status.PvcName
@@ -305,18 +244,125 @@ var _ = Describe("TUF controller", func() {
 			Expect(ingress.Spec.Rules[0].IngressRuleValue.HTTP.Paths[0].Backend.Service.Name).Should(Equal(service.Name))
 			Expect(ingress.Spec.Rules[0].IngressRuleValue.HTTP.Paths[0].Backend.Service.Port.Name).Should(Equal(tufConstants.PortName))
 
-			By("Checking the readiness conditions for all configured bindings")
-			Eventually(func(g Gomega, ctx context.Context) error {
-				found := &rhtasv1.Tuf{}
-				g.Expect(suite.Client().Get(ctx, typeNamespaceName, found)).Should(Succeed())
-				for _, name := range []string{rhtasv1.TufKeyRekor, rhtasv1.TufKeyCTFE, rhtasv1.TufKeyFulcio} {
-					condition := meta.FindStatusCondition(found.Status.Conditions, name)
-					g.Expect(condition).ShouldNot(BeNil(), name)
-					g.Expect(condition.Status).Should(Equal(metav1.ConditionTrue), name)
-					g.Expect(condition.Reason).Should(Equal(state.Ready.String()), name)
+			By("Creating component CRs referenced by the Tuf bindings")
+			componentObjects := []apis.AddressableConditionAware{
+				&rhtasv1.CTlog{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "ctlog-test",
+						Namespace: typeNamespaceName.Namespace,
+					},
+					Spec: rhtasv1.CTlogSpec{
+						Logs: []rhtasv1.CTLogConfig{
+							{
+								Prefix: "log",
+								Active: ptr.To(true),
+								Signer: &rhtasv1.CTlogSigner{Type: "file"},
+							},
+						},
+					},
+				},
+				&rhtasv1.Rekor{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "rekor-test",
+						Namespace: typeNamespaceName.Namespace,
+					},
+				},
+			}
+			for _, component := range componentObjects {
+				Expect(suite.Client().Create(ctx, component)).To(Succeed())
+			}
+
+			By("Marking the referenced CTlog and Rekor instances Ready")
+			for _, component := range componentObjects {
+				switch c := component.(type) {
+				case *rhtasv1.CTlog:
+					Expect(setStatusURL(c, "https://ctlog.example.com")).To(BeTrue())
+					c.Status.Logs = []rhtasv1.CTlogLogStatus{
+						{
+							Prefix:    "test-log",
+							Active:    true,
+							PublicKey: tufTestPublicKeyPEM,
+						},
+					}
+				case *rhtasv1.Rekor:
+					Expect(setStatusURL(c, "https://rekor.example.com")).To(BeTrue())
+					c.Status.PublicKey = tufTestPublicKeyPEM
 				}
-				return nil
+				component.SetCondition(metav1.Condition{
+					Type:    constants.ReadyCondition,
+					Status:  metav1.ConditionTrue,
+					Reason:  state.Ready.String(),
+					Message: "Component is ready",
+				})
+				Expect(suite.Client().Status().Update(ctx, component)).To(Succeed())
+			}
+
+			By("Trust-root sync starts once Ready and components resolve")
+			Eventually(func(g Gomega, ctx context.Context) string {
+				g.Expect(suite.Client().Get(ctx, typeNamespaceName, found)).Should(Succeed())
+				cond := meta.FindStatusCondition(found.Status.Conditions, tufConstants.TrustRootSynced)
+				g.Expect(cond).Should(Not(BeNil()))
+				return cond.Reason
+			}).WithContext(ctx).Should(Equal(tufConstants.SyncInProgress))
+
+			By("Waiting until Trust-root sync job is created")
+			trustRootSyncJob := &batchv1.Job{}
+			Eventually(func(ctx context.Context) error {
+				return suite.Client().Get(ctx, types.NamespacedName{Name: "trust-root-sync", Namespace: TufNamespace}, trustRootSyncJob)
 			}).WithContext(ctx).Should(Succeed())
+
+			By("Move to Trust-root sync job to completed")
+			trustRootSyncJob.Status.Conditions = []batchv1.JobCondition{
+				{Status: corev1.ConditionTrue, Type: batchv1.JobComplete, Reason: state.Ready.String()},
+				{Status: corev1.ConditionTrue, Type: batchv1.JobSuccessCriteriaMet, Reason: state.Ready.String()},
+			}
+			syncNow := metav1.Now()
+			trustRootSyncJob.Status.StartTime = &syncNow
+			trustRootSyncJob.Status.CompletionTime = &syncNow
+			Expect(suite.Client().Status().Update(ctx, trustRootSyncJob)).Should(Succeed())
+
+			By("Creating succeeded sync job pod with targets version")
+			syncPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "trust-root-sync-pod",
+					Namespace: TufNamespace,
+					Labels: map[string]string{
+						batchv1.ControllerUidLabel: string(trustRootSyncJob.UID),
+					},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "trust-root-sync",
+						Image: "test",
+					}},
+				},
+			}
+			Expect(suite.Client().Create(ctx, syncPod)).To(Succeed())
+			syncPod.Status.Phase = corev1.PodSucceeded
+			syncPod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name: "trust-root-sync",
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{Message: `{"targets":{"version":1}}`},
+				},
+			}}
+			Expect(suite.Client().Status().Update(ctx, syncPod)).To(Succeed())
+
+			By("Checking if Trust-root is published")
+			Eventually(func(g Gomega, ctx context.Context) bool {
+				g.Expect(suite.Client().Get(ctx, typeNamespaceName, found)).Should(Succeed())
+				return meta.IsStatusConditionTrue(found.Status.Conditions, tufConstants.TrustRootSynced)
+			}).WithContext(ctx).Should(BeTrue())
+			Expect(found.Status.TrustRoot).ToNot(BeNil())
+			Expect(found.Status.TrustRoot.Published).ToNot(BeNil())
+			Expect(found.Status.TrustRoot.Published.Fulcio).To(HaveLen(1))
+			Expect(found.Status.TrustRoot.Published.Fulcio[0].URL).To(Equal("https://fulcio.example.com"))
+			Expect(found.Status.TrustRoot.Published.Fulcio[0].OIDCIssuers).To(Equal([]string{"https://oidc.example.com"}))
+			Expect(found.Status.TrustRoot.Published.Rekor).To(HaveLen(1))
+			Expect(found.Status.TrustRoot.Published.Rekor[0].URL).To(Equal("https://rekor.example.com"))
+			Expect(found.Status.TrustRoot.Published.Ctlog).To(HaveLen(1))
+			Expect(found.Status.TrustRoot.Published.Ctlog[0].URL).To(Equal("https://ctlog.example.com"))
+			Expect(found.Status.TrustRoot.LastPublishTime).To(Not(BeNil()))
+			Expect(found.Status.TrustRoot.PublishedTargetsVersion).To(Equal(int64(1)))
 
 			By("Checking if controller will return deployment to desired state")
 			deployment = &appsv1.Deployment{}

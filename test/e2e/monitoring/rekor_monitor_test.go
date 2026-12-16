@@ -70,7 +70,7 @@ var _ = Describe("Rekor Monitor", Ordered, func() {
 
 	Describe("Monitor Pod Deployment", func() {
 		It("should have a running rekor-monitor pod", func(ctx SpecContext) {
-			By("Waiting for monitor pod to be running")
+			By("Waiting for monitor pod to be ready")
 			Eventually(func(g Gomega) {
 				podList := &v1.PodList{}
 				err := cli.List(ctx, podList,
@@ -83,10 +83,9 @@ var _ = Describe("Rekor Monitor", Ordered, func() {
 
 				rekorMonitorPod = podList.Items[0]
 				g.Expect(rekorMonitorPod.Status.Phase).To(Equal(v1.PodRunning))
+				g.Expect(rekorMonitorPod.Status.ContainerStatuses).To(HaveLen(1))
+				g.Expect(rekorMonitorPod.Status.ContainerStatuses[0].Ready).To(BeTrue())
 			}).Should(Succeed())
-
-			Expect(rekorMonitorPod.Status.ContainerStatuses).To(HaveLen(1))
-			Expect(rekorMonitorPod.Status.ContainerStatuses[0].Ready).To(BeTrue())
 		})
 
 		It("should create and run the rekor-monitor StatefulSet", func(ctx SpecContext) {

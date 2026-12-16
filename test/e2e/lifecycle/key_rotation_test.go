@@ -3,51 +3,45 @@
 package lifecycle
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/google/trillian/crypto/keyspb"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	rhtasv1 "github.com/securesign/operator/api/v1"
+	"github.com/securesign/operator/internal/action/trustmaterial"
 	"github.com/securesign/operator/internal/annotations"
+	"github.com/securesign/operator/internal/apis"
 	ctlogActions "github.com/securesign/operator/internal/controller/ctlog/actions"
-	"github.com/securesign/operator/internal/controller/ctlog/configpb"
 	fulcioActions "github.com/securesign/operator/internal/controller/fulcio/actions"
 	rekorActions "github.com/securesign/operator/internal/controller/rekor/actions"
-	tufAction "github.com/securesign/operator/internal/controller/tuf/constants"
+	tsaActions "github.com/securesign/operator/internal/controller/tsa/actions"
+	"github.com/securesign/operator/internal/controller/tuf/trustroot"
 	"github.com/securesign/operator/internal/labels"
-	"github.com/securesign/operator/internal/utils/kubernetes"
 	"github.com/securesign/operator/test/e2e/support"
 	testKubernetes "github.com/securesign/operator/test/e2e/support/kubernetes"
 	"github.com/securesign/operator/test/e2e/support/postgresql"
 	"github.com/securesign/operator/test/e2e/support/steps"
 	"github.com/securesign/operator/test/e2e/support/tas"
-	clients "github.com/securesign/operator/test/e2e/support/tas/cli"
 	"github.com/securesign/operator/test/e2e/support/tas/ctlog"
 	"github.com/securesign/operator/test/e2e/support/tas/fulcio"
 	"github.com/securesign/operator/test/e2e/support/tas/rekor"
 	"github.com/securesign/operator/test/e2e/support/tas/securesign"
 	"github.com/securesign/operator/test/e2e/support/tas/tsa"
-	"google.golang.org/protobuf/encoding/prototext"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/anypb"
-	"google.golang.org/protobuf/types/known/timestamppb"
+	"github.com/securesign/operator/test/e2e/support/tas/tuf"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	runtimeCli "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/config"
 )
 
 var _ = Describe("Key rotation test", Ordered, func() {
@@ -56,20 +50,11 @@ var _ = Describe("Key rotation test", Ordered, func() {
 		targetImageName                                           string
 		namespace                                                 *v1.Namespace
 		s                                                         *rhtasv1.Securesign
-		oldFulcioCert, oldRekorPub, oldTsa                        []byte
-		newFulcioCert, newRekorSigner, newCtlConfig, newTsaSecret *v1.Secret
-		err                                                       error
-		tufRepoWorkdir                                            string
-		tufPod                                                    v1.Pod
+		oldRekorPub                                               []byte
+		newFulcioCert, newRekorSigner, newCtlSigner, newTsaSecret *v1.Secret
 		runningTimestamp                                          time.Time
 		fipsEnabled                                               bool
 	)
-
-	BeforeAll(func() {
-		if _, err := exec.LookPath("tufcli"); err != nil {
-			Skip("tufcli command not found")
-		}
-	})
 
 	BeforeAll(steps.DetectAndConfigureFIPS(cli, func(enabled bool) {
 		fipsEnabled = enabled
@@ -118,15 +103,6 @@ var _ = Describe("Key rotation test", Ordered, func() {
 	})
 
 	Describe("Fulcio cert rotation", func() {
-
-		It("Download fulcio cert", func(ctx SpecContext) {
-			f := fulcio.Get(ctx, cli, namespace.Name, s.Name)
-			Expect(f).ToNot(BeNil())
-			oldFulcioCert, err = kubernetes.GetSecretData(ctx, cli, namespace.Name, f.Status.Certificate.CARef)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(oldFulcioCert).ToNot(BeEmpty())
-		})
-
 		It("Update fulcio cert", func(ctx SpecContext) {
 			secretName := "new-fulcio-cert"
 			newFulcioCert = fulcio.CreateSecret(namespace.Name, secretName)
@@ -171,21 +147,6 @@ var _ = Describe("Key rotation test", Ordered, func() {
 
 	})
 	Describe("Update rekor signer", func() {
-		var oldRekorSigner []byte
-		It("Download rekor signer", func(ctx SpecContext) {
-			r := rekor.Get(ctx, cli, namespace.Name, s.Name)
-			Expect(r).ToNot(BeNil())
-			signerSecret, err := kubernetes.GetSecret(ctx, cli, namespace.Name, r.Status.Signer.KeyRef.Name)
-			Expect(err).ToNot(HaveOccurred())
-
-			oldRekorSigner = signerSecret.Data[r.Status.Signer.KeyRef.Key]
-			Expect(oldRekorSigner).ToNot(BeEmpty())
-
-			oldRekorPub = signerSecret.Data["public"]
-			Expect(oldRekorPub).ToNot(BeEmpty())
-
-		})
-
 		It("Update rekor signer", func(ctx SpecContext) {
 			oldTreeId := rekor.Get(ctx, cli, namespace.Name, s.Name).Status.TreeID
 			Expect(oldTreeId).ToNot(BeNil())
@@ -258,25 +219,6 @@ var _ = Describe("Key rotation test", Ordered, func() {
 	})
 
 	Describe("Update transparency log", func() {
-		var oldCtlogPub []byte
-		It("Download ctlog public key", func(ctx SpecContext) {
-			c := ctlog.Get(ctx, cli, namespace.Name, s.Name)
-			Expect(c).ToNot(BeNil())
-
-			var err error
-			var activePublicKeyRef *rhtasv1.SecretKeySelector
-			for _, log := range c.Status.Logs {
-				if log.Active {
-					activePublicKeyRef = log.PublicKeyRef
-					break
-				}
-			}
-			Expect(activePublicKeyRef).ToNot(BeNil())
-			oldCtlogPub, err = kubernetes.GetSecretData(ctx, cli, s.Namespace, activePublicKeyRef)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(oldCtlogPub).ToNot(BeEmpty())
-		})
-
 		It("Update ctlog keys", func(ctx SpecContext) {
 			c := ctlog.Get(ctx, cli, namespace.Name, s.Name)
 			Expect(c).ToNot(BeNil())
@@ -291,9 +233,6 @@ var _ = Describe("Key rotation test", Ordered, func() {
 			Expect(activeLog).ToNot(BeNil())
 			oldTreeId := activeLog.LogId
 			Expect(oldTreeId).ToNot(BeNil())
-
-			oldConfig, err := ctlog.GetConfigSecret(ctx, cli, s.Namespace, c.Status.ServerConfigRef.Name)
-			Expect(err).ToNot(HaveOccurred())
 
 			drainingPod := updateTree(namespace.Name, oldTreeId, "DRAINING")
 			Expect(cli.Create(ctx, drainingPod)).To(Succeed())
@@ -325,49 +264,10 @@ var _ = Describe("Key rotation test", Ordered, func() {
 
 			newTreeId, err := strconv.ParseInt(match[1], 10, 64)
 			Expect(err).NotTo(HaveOccurred())
-			secretName := "new-ctlog"
-			newCtlConfig = ctlog.CreateSecret(namespace.Name, secretName)
 
-			cfg := &configpb.LogMultiConfig{}
-			now := time.Now()
-			timestamp := &timestamppb.Timestamp{
-				Seconds: now.Unix(), Nanos: int32(now.Nanosecond()),
-			}
-			Expect(prototext.Unmarshal(oldConfig.Data["config"], cfg)).To(Succeed())
-			frozen := cfg.LogConfigs.Config[0]
-			Expect(frozen).ToNot(BeNil())
+			newCtlSigner = ctlog.CreateSecret(namespace.Name, "new-ctlog")
 
-			cfg.LogConfigs.Config = append(cfg.LogConfigs.Config, proto.Clone(frozen).(*configpb.LogConfig))
-			active := cfg.LogConfigs.Config[1]
-
-			frozen.NotAfterLimit = timestamp
-			frozen.Prefix = "trusted-artifact-signer-0"
-			frozenKey := &keyspb.PEMKeyFile{}
-			Expect(anypb.UnmarshalTo(frozen.PrivateKey, frozenKey, proto.UnmarshalOptions{})).To(Succeed())
-			frozenKey.Path = "/ctfe-keys/private-0"
-			frozenAnyKey, err := anypb.New(frozenKey)
-			Expect(err).ToNot(HaveOccurred())
-			frozen.PrivateKey = frozenAnyKey
-
-			active.LogId = newTreeId
-			active.Prefix = "trusted-artifact-signer"
-			activeAnyKey, err := anypb.New(&keyspb.PEMKeyFile{
-				Path:     "/ctfe-keys/private",
-				Password: string(newCtlConfig.Data["password"]),
-			})
-			Expect(err).ToNot(HaveOccurred())
-			active.PrivateKey = activeAnyKey
-			active.PublicKey = nil
-			active.NotAfterStart = timestamp
-
-			configdata, err := prototext.Marshal(cfg)
-			Expect(err).ToNot(HaveOccurred())
-			newCtlConfig.Data["config"] = configdata
-			newCtlConfig.Data["fulcio-0"] = oldConfig.Data[fmt.Sprintf("log-%d-root-0", *oldTreeId)]
-			newCtlConfig.Data["private-0"] = oldConfig.Data[fmt.Sprintf("log-%d-private", *oldTreeId)]
-			newCtlConfig.Data["public-0"] = oldCtlogPub
-
-			Expect(cli.Create(ctx, newCtlConfig)).To(Succeed())
+			Expect(cli.Create(ctx, newCtlSigner)).To(Succeed())
 
 			Eventually(func() error {
 				f := securesign.Get(ctx, cli, s.Namespace, s.Name)
@@ -383,13 +283,13 @@ var _ = Describe("Key rotation test", Ordered, func() {
 							File: &rhtasv1.CTlogFile{
 								PrivateKeyRef: &rhtasv1.SecretKeySelector{
 									LocalObjectReference: rhtasv1.LocalObjectReference{
-										Name: secretName,
+										Name: newCtlSigner.Name,
 									},
 									Key: "private",
 								},
 								PublicKeyRef: &rhtasv1.SecretKeySelector{
 									LocalObjectReference: rhtasv1.LocalObjectReference{
-										Name: secretName,
+										Name: newCtlSigner.Name,
 									},
 									Key: "public",
 								},
@@ -403,28 +303,11 @@ var _ = Describe("Key rotation test", Ordered, func() {
 						Signer: &rhtasv1.CTlogSigner{
 							Type: "file",
 							File: &rhtasv1.CTlogFile{
-								PrivateKeyRef: &rhtasv1.SecretKeySelector{
-									LocalObjectReference: rhtasv1.LocalObjectReference{
-										Name: secretName,
-									},
-									Key: "private-0",
-								},
-								PublicKeyRef: &rhtasv1.SecretKeySelector{
-									LocalObjectReference: rhtasv1.LocalObjectReference{
-										Name: secretName,
-									},
-									Key: "public-0",
-								},
+								PrivateKeyRef: activeLog.PrivateKeyRef,
+								PublicKeyRef:  activeLog.PublicKeyRef,
 							},
 						},
-						RootCerts: []rhtasv1.SecretKeySelector{
-							{
-								LocalObjectReference: rhtasv1.LocalObjectReference{
-									Name: secretName,
-								},
-								Key: "fulcio-0",
-							},
-						},
+						RootCerts: activeLog.RootCertificates,
 					},
 				}
 
@@ -445,15 +328,6 @@ var _ = Describe("Key rotation test", Ordered, func() {
 	})
 
 	Describe("Update tsa", func() {
-
-		It("Download tsa cert", func(ctx SpecContext) {
-			t := tsa.Get(ctx, cli, namespace.Name, s.Name)
-			Expect(t).ToNot(BeNil())
-			oldTsa, err = kubernetes.GetSecretData(ctx, cli, namespace.Name, t.Status.Signer.CertificateChainRef)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(oldTsa).ToNot(BeEmpty())
-		})
-
 		It("Update tsa cert", func(ctx SpecContext) {
 			secretName := "new-tsa-cert"
 			newTsaSecret = tsa.CreateSecrets(namespace.Name, secretName)
@@ -483,7 +357,7 @@ var _ = Describe("Key rotation test", Ordered, func() {
 			}).Should(Succeed())
 			Eventually(func(g Gomega) bool {
 				list := &v1.PodList{}
-				g.Expect(cli.List(ctx, list, runtimeCli.InNamespace(s.Namespace), runtimeCli.MatchingLabels{labels.LabelAppComponent: fulcioActions.ComponentName})).To(Succeed())
+				g.Expect(cli.List(ctx, list, runtimeCli.InNamespace(s.Namespace), runtimeCli.MatchingLabels{labels.LabelAppComponent: tsaActions.ComponentName})).To(Succeed())
 				for _, p := range list.Items {
 					if p.CreationTimestamp.After(runningTimestamp) {
 						return true
@@ -495,115 +369,52 @@ var _ = Describe("Key rotation test", Ordered, func() {
 		})
 	})
 
-	Describe("Update TUF repository", func() {
-		var certs string
-		It("Download TUF repository", func(ctx SpecContext) {
-			certs, err = os.MkdirTemp(os.TempDir(), "certs")
-			Expect(err).ToNot(HaveOccurred())
-
-			tufRepoWorkdir, err = os.MkdirTemp(os.TempDir(), "tuf-repo")
-			Expect(err).ToNot(HaveOccurred())
-
-			tufKeys := &v1.Secret{}
-			Expect(os.Mkdir(filepath.Join(tufRepoWorkdir, "keys"), 0777)).To(Succeed())
-			Expect(cli.Get(ctx, runtimeCli.ObjectKey{Name: "tuf-root-keys", Namespace: namespace.Name}, tufKeys)).To(Succeed())
-			for k, v := range tufKeys.Data {
-				Expect(os.WriteFile(filepath.Join(tufRepoWorkdir, "keys", k), v, 0644)).To(Succeed())
-			}
-
-			Expect(os.Mkdir(filepath.Join(tufRepoWorkdir, "tuf-repo"), 0777)).To(Succeed())
-			tufPodList := &v1.PodList{}
-			Expect(cli.List(ctx, tufPodList, runtimeCli.InNamespace(namespace.Name), runtimeCli.MatchingLabels{labels.LabelAppName: tufAction.DeploymentName})).To(Succeed())
-			Expect(tufPodList.Items).To(HaveLen(1))
-			tufPod = tufPodList.Items[0]
-
-			Expect(testKubernetes.CopyFromPod(ctx, tufPod, "/var/www/html", filepath.Join(tufRepoWorkdir, "tuf-repo"))).To(Succeed())
-		})
-
-		It("Resolve service URLs", func(ctx SpecContext) {
-			s = securesign.Get(ctx, cli, namespace.Name, s.Name)
-			Expect(s.Status.FulcioStatus.URL).ToNot(BeEmpty())
-			Expect(s.Status.RekorStatus.URL).ToNot(BeEmpty())
-			Expect(s.Status.TufStatus.URL).ToNot(BeEmpty())
-			Expect(s.Status.TSAStatus.URL).ToNot(BeEmpty())
-		})
-
-		It("Rotate fulcio certs", func(ctx SpecContext) {
-			Expect(os.WriteFile(certs+"/new-fulcio.cert.pem", newFulcioCert.Data["cert"], 0644)).To(Succeed())
-			Expect(os.WriteFile(certs+"/fulcio_v1.crt.pem", oldFulcioCert, 0644)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("fulcio", "fulcio_v1.crt.pem", s.Status.FulcioStatus.URL, tufRepoWorkdir, true)...)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("fulcio", "new-fulcio.cert.pem", s.Status.FulcioStatus.URL, tufRepoWorkdir, false)...)).To(Succeed())
-		})
-
-		It("Rotate rekor signer ", func(ctx SpecContext) {
-			Expect(os.WriteFile(certs+"/new-rekor.pub", newRekorSigner.Data["public"], 0644)).To(Succeed())
-			Expect(os.WriteFile(certs+"/rekor.pub", oldRekorPub, 0644)).To(Succeed())
-
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("rekor", "rekor.pub", s.Status.RekorStatus.URL, tufRepoWorkdir, true)...)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("rekor", "new-rekor.pub", s.Status.RekorStatus.URL, tufRepoWorkdir, false)...)).To(Succeed())
-		})
-
-		It("Rotate transparency log ", func(ctx SpecContext) {
-			Expect(os.WriteFile(certs+"/new-ctlog-public.pem", newCtlConfig.Data["public"], 0644)).To(Succeed())
-			Expect(os.WriteFile(certs+"/ctfe.pub", newCtlConfig.Data["public-0"], 0644)).To(Succeed())
-
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("ctlog", "ctfe.pub", fmt.Sprintf("https://%s.%s.svc", ctlogActions.DeploymentName, namespace.Name), tufRepoWorkdir, true)...)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("ctlog", "new-ctlog-public.pem", fmt.Sprintf("https://%s.%s.svc", ctlogActions.DeploymentName, namespace.Name), tufRepoWorkdir, false)...)).To(Succeed())
-		})
-
-		It("Rotate tsa ", func(ctx SpecContext) {
-			Expect(os.WriteFile(certs+"/new-tsa.certchain.pem", newTsaSecret.Data["certificateChain"], 0644)).To(Succeed())
-			Expect(os.WriteFile(certs+"/tsa.certchain.pem", oldTsa, 0644)).To(Succeed())
-
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("tsa", "tsa.certchain.pem", s.Status.TSAStatus.URL, tufRepoWorkdir, true)...)).To(Succeed())
-			Expect(clients.ExecuteInDir(certs, "tufcli", tufToolParams("tsa", "new-tsa.certchain.pem", s.Status.TSAStatus.URL, tufRepoWorkdir, false)...)).To(Succeed())
-		})
-	})
-
-	It("Upload the TUF repository back", func(ctx SpecContext) {
-		Expect(testKubernetes.CopyToPod(ctx, config.GetConfigOrDie(), tufPod, filepath.Join(tufRepoWorkdir, "tuf-repo"), "/var/www/html")).To(Succeed())
-	})
-
 	It("Acknowledge trust material drift on rotated components", func(ctx SpecContext) {
-		Eventually(func(g Gomega) error {
-			c := rekor.Get(ctx, cli, namespace.Name, s.Name)
-			g.Expect(c).ToNot(BeNil())
-			if c.Annotations == nil {
-				c.Annotations = map[string]string{}
-			}
-			c.Annotations[annotations.RefreshTrustMaterial] = "true"
-			return cli.Update(ctx, c)
-		}).Should(Succeed())
+		components := []struct {
+			kind     trustroot.ComponentKey
+			object   apis.ConditionsAwareObject
+			material []byte
+		}{
+			{trustroot.Rekor, &rhtasv1.Rekor{}, newRekorSigner.Data["public"]},
+			{trustroot.Fulcio, &rhtasv1.Fulcio{}, newFulcioCert.Data["cert"]},
+			{trustroot.CTFE, &rhtasv1.CTlog{}, newCtlSigner.Data["public"]},
+			{trustroot.TSA, &rhtasv1.TimestampAuthority{}, newTsaSecret.Data["certificateChain"]},
+		}
+		key := runtimeCli.ObjectKeyFromObject(s)
+		binding := rhtasv1.TrustRootBinding{ServiceReference: rhtasv1.ServiceReference{
+			Ref: &rhtasv1.ServiceReferenceRef{Name: key.Name, Namespace: key.Namespace},
+		}}
+		for _, component := range components {
+			By(fmt.Sprintf("Waiting for %s to expose the rotated trust material", component.kind))
+			Eventually(func(g Gomega, ctx context.Context) {
+				current := component.object.DeepCopyObject().(apis.ConditionsAwareObject)
+				g.Expect(cli.Get(ctx, key, current)).To(Succeed())
+				resolved := meta.FindStatusCondition(current.GetConditions(), trustmaterial.TrustMaterialCondition)
+				g.Expect(resolved).NotTo(BeNil())
+				g.Expect(resolved.ObservedGeneration).To(Equal(current.GetGeneration()), "trust material observed generation")
+				anns := current.GetAnnotations()
+				if resolved.Reason == trustmaterial.ReasonDrifted && anns[annotations.RefreshTrustMaterial] != "true" {
+					if anns == nil {
+						anns = make(map[string]string)
+					}
+					anns[annotations.RefreshTrustMaterial] = "true"
+					current.SetAnnotations(anns)
+					g.Expect(cli.Update(ctx, current)).To(Succeed())
+				}
+				g.Expect(resolved.Status).To(Equal(metav1.ConditionTrue), "%s: %s", resolved.Reason, resolved.Message)
+				material, err := trustroot.ResolveBinding(ctx, cli, key.Namespace, component.kind, binding)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(strings.TrimSpace(material.TrustMaterial)).To(Equal(strings.TrimSpace(string(component.material))))
+			}).WithContext(ctx).Should(Succeed())
+		}
+	})
 
-		Eventually(func(g Gomega) error {
-			c := fulcio.Get(ctx, cli, namespace.Name, s.Name)
-			g.Expect(c).ToNot(BeNil())
-			if c.Annotations == nil {
-				c.Annotations = map[string]string{}
-			}
-			c.Annotations[annotations.RefreshTrustMaterial] = "true"
-			return cli.Update(ctx, c)
-		}).Should(Succeed())
+	Describe("Update TUF repository", func() {
+		It("Rotate", func(ctx SpecContext) {
+			tuf.RotateTufRepository(ctx, cli, namespace.Name, s.Name,
+				rhtasv1.TufKeyCTFE, rhtasv1.TufKeyRekor, rhtasv1.TufKeyFulcio, rhtasv1.TufKeyTSA)
+		})
 
-		Eventually(func(g Gomega) error {
-			c := ctlog.Get(ctx, cli, namespace.Name, s.Name)
-			g.Expect(c).ToNot(BeNil())
-			if c.Annotations == nil {
-				c.Annotations = map[string]string{}
-			}
-			c.Annotations[annotations.RefreshTrustMaterial] = "true"
-			return cli.Update(ctx, c)
-		}).Should(Succeed())
-
-		Eventually(func(g Gomega) error {
-			c := tsa.Get(ctx, cli, namespace.Name, s.Name)
-			g.Expect(c).ToNot(BeNil())
-			if c.Annotations == nil {
-				c.Annotations = map[string]string{}
-			}
-			c.Annotations[annotations.RefreshTrustMaterial] = "true"
-			return cli.Update(ctx, c)
-		}).Should(Succeed())
 	})
 
 	It("Validate all pods are running", func(ctx SpecContext) {
@@ -619,25 +430,6 @@ var _ = Describe("Key rotation test", Ordered, func() {
 	})
 
 })
-
-func tufToolParams(component, targetName, url string, workdir string, expire bool) []string {
-	args := []string{
-		"rhtas",
-		"--root", workdir + "/tuf-repo/root.json",
-		"--key", workdir + "/keys/snapshot.pem",
-		"--key", workdir + "/keys/targets.pem",
-		"--key", workdir + "/keys/timestamp.pem",
-		fmt.Sprintf("--set-%s-target", component), targetName,
-		fmt.Sprintf("--%s-uri", component), url,
-		"--outdir", workdir + "/tuf-repo",
-		"--metadata-url", "file://" + workdir + "/tuf-repo",
-	}
-
-	if expire {
-		args = append(args, fmt.Sprintf("--%s-status", component), "Expired")
-	}
-	return args
-}
 
 func updateTree(namespace string, treeId *int64, state string) *v1.Pod {
 	args := []string{

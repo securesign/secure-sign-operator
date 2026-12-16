@@ -8,7 +8,7 @@ import (
 	"github.com/securesign/operator/internal/action/trustmaterial"
 	"github.com/securesign/operator/internal/annotations"
 	"github.com/securesign/operator/internal/constants"
-	tufAction "github.com/securesign/operator/internal/controller/tuf/constants"
+	tufConstants "github.com/securesign/operator/internal/controller/tuf/constants"
 	"github.com/securesign/operator/internal/state"
 	"github.com/securesign/operator/test/e2e/support/steps"
 	"github.com/securesign/operator/test/e2e/support/tas"
@@ -24,6 +24,7 @@ import (
 	"github.com/securesign/operator/test/e2e/support"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	runtimeCli "sigs.k8s.io/controller-runtime/pkg/client"
@@ -72,7 +73,7 @@ var _ = Describe("CTlog update", Ordered, func() {
 
 		It("stored current deployment observed generations ", func(ctx SpecContext) {
 			tufGeneration = getDeploymentGeneration(ctx, cli,
-				types.NamespacedName{Namespace: namespace.Name, Name: tufAction.DeploymentName},
+				types.NamespacedName{Namespace: namespace.Name, Name: tufConstants.DeploymentName},
 			)
 			Expect(tufGeneration).Should(BeNumerically(">", 0))
 			ctlogGeneration = getDeploymentGeneration(ctx, cli,
@@ -158,32 +159,38 @@ var _ = Describe("CTlog update", Ordered, func() {
 		})
 
 		It("update TUF deployment", func(ctx SpecContext) {
+			const targetName = rhtasv1.TufKeyCTFE + "-v2"
+
 			Eventually(func(g Gomega) error {
 				g.Expect(cli.Get(ctx, runtimeCli.ObjectKeyFromObject(s), s)).To(Succeed())
+				ctl := ctlog.Get(ctx, cli, namespace.Name, s.Name)
+				g.Expect(ctl).ToNot(BeNil())
+				g.Expect(ctl.Status.URL).ToNot(BeEmpty())
 				s.Spec.Tuf.Ctlog = []rhtasv1.TrustRootBinding{
 					{
+						ServiceReference: rhtasv1.ServiceReference{URL: ctl.Status.URL},
 						SecretRef: &rhtasv1.SecretKeySelector{
-							LocalObjectReference: rhtasv1.LocalObjectReference{
-								Name: "my-ctlog-secret",
-							},
-							Key: "public",
+							LocalObjectReference: rhtasv1.LocalObjectReference{Name: "my-ctlog-secret"},
+							Key:                  "public",
 						},
+						TargetName: targetName,
 					},
 				}
 				return cli.Update(ctx, s)
 			}).Should(Succeed())
-			Eventually(func(g Gomega) []rhtasv1.TufKeyStatus {
+
+			Eventually(func(g Gomega) {
 				t := tuf.Get(ctx, cli, namespace.Name, s.Name)
-				return t.Status.Keys
-			}).Should(And(HaveLen(4), WithTransform(func(keys []rhtasv1.TufKeyStatus) string {
-				for _, k := range keys {
-					if k.Name == rhtasv1.TufKeyCTFE {
-						return k.SecretRef.Name
-					}
-				}
-				return ""
-			}, Equal("my-ctlog-secret"))))
-			tuf.RefreshTufRepository(ctx, cli, namespace.Name, s.Name)
+				g.Expect(t).ToNot(BeNil())
+				synced := meta.FindStatusCondition(t.Status.Conditions, tufConstants.TrustRootSynced)
+				g.Expect(synced).ToNot(BeNil())
+				g.Expect(synced.Status).To(Equal(metav1.ConditionTrue), "%s: %s", synced.Reason, synced.Message)
+				g.Expect(synced.ObservedGeneration).To(Equal(t.Generation))
+				g.Expect(t.Status.TrustRoot).ToNot(BeNil())
+				g.Expect(t.Status.TrustRoot.Published).ToNot(BeNil())
+				g.Expect(t.Status.TrustRoot.Published.Ctlog).To(ContainElement(HaveField("TargetName", targetName)))
+			}).Should(Succeed())
+
 		})
 
 		It("verify CTlog and TUF", func(ctx SpecContext) {

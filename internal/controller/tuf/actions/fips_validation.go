@@ -26,26 +26,22 @@ func NewFIPSValidationAction() action.Action[*rhtasv1.Tuf] {
 func tufCryptoMaterial(ctx context.Context, i *rhtasv1.Tuf, c client.Client) ([]fipsAction.CryptoRef, error) {
 	var refs []fipsAction.CryptoRef
 
-	specHasRef := make(map[string]bool)
-	for _, key := range trustroot.ActiveKeys(i) {
-		secretRef := trustroot.Binding(i, key).SecretRef
-		if secretRef == nil {
-			continue
-		}
-		specHasRef[key.String()] = true
-		if err := fipsAction.AppendSecretRef(ctx, c, i.Namespace, secretRef,
-			fmt.Sprintf("spec.%s[0].secretRef", key), fipsutil.ValidateCryptoMaterialPEM, &refs); err != nil {
-			return nil, err
-		}
+	components := map[string][]rhtasv1.TrustRootBinding{
+		"ctlog":  i.Status.TrustRoot.Published.Ctlog,
+		"fulcio": trustroot.AsTrustRootBindings(i.Status.TrustRoot.Published.Fulcio),
+		"rekor":  i.Status.TrustRoot.Published.Rekor,
+		"tsa":    i.Status.TrustRoot.Published.Tsa,
 	}
+	for component, array := range components {
+		for _, key := range array {
 
-	for _, ks := range i.Status.Keys {
-		if ks.SecretRef == nil || specHasRef[ks.Name] {
-			continue
-		}
-		if err := fipsAction.AppendSecretRef(ctx, c, i.Namespace, ks.SecretRef,
-			fmt.Sprintf("status.keys[%s] (autodiscovered)", ks.Name), fipsutil.ValidateCryptoMaterialPEM, &refs); err != nil {
-			return nil, err
+			if key.SecretRef == nil {
+				continue
+			}
+			if err := fipsAction.AppendSecretRef(ctx, c, i.Namespace, key.SecretRef,
+				fmt.Sprintf("status.trustRoot.published.%s[0].secretRef", component), fipsutil.ValidateCryptoMaterialPEM, &refs); err != nil {
+				return nil, err
+			}
 		}
 	}
 

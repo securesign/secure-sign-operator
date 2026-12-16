@@ -15,6 +15,7 @@ import (
 	"github.com/securesign/operator/internal/annotations"
 	ctlogAction "github.com/securesign/operator/internal/controller/ctlog/actions"
 	"github.com/securesign/operator/internal/controller/ctlog/configpb"
+	tufConstants "github.com/securesign/operator/internal/controller/tuf/constants"
 	"github.com/securesign/operator/internal/labels"
 	"github.com/securesign/operator/internal/utils/kubernetes"
 	"github.com/securesign/operator/test/e2e/support"
@@ -31,6 +32,7 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	runtimeCli "sigs.k8s.io/controller-runtime/pkg/client"
@@ -338,35 +340,37 @@ var _ = Describe("CTlog sharding configuration", Ordered, func() {
 		})
 
 		It("Update TUF with new CTlog public key", func(ctx SpecContext) {
+			const targetName = rhtasv1.TufKeyCTFE + "-v2"
+
 			Eventually(func(g Gomega) error {
 				g.Expect(cli.Get(ctx, runtimeCli.ObjectKeyFromObject(s), s)).To(Succeed())
+				ctl := ctlog.Get(ctx, cli, namespace.Name, s.Name)
+				g.Expect(ctl).ToNot(BeNil())
+				g.Expect(ctl.Status.URL).ToNot(BeEmpty())
 				s.Spec.Tuf.Ctlog = []rhtasv1.TrustRootBinding{
 					{
+						ServiceReference: rhtasv1.ServiceReference{URL: ctl.Status.URL},
 						SecretRef: &rhtasv1.SecretKeySelector{
-							LocalObjectReference: rhtasv1.LocalObjectReference{
-								Name: "ctlog-sharding-config",
-							},
-							Key: "public",
+							LocalObjectReference: rhtasv1.LocalObjectReference{Name: "ctlog-sharding-config"},
+							Key:                  "public",
 						},
+						TargetName: targetName,
 					},
 				}
 				return cli.Update(ctx, s)
 			}).Should(Succeed())
-			Eventually(func(g Gomega) []rhtasv1.TufKeyStatus {
-				t := tuf.Get(ctx, cli, namespace.Name, s.Name)
-				return t.Status.Keys
-			}).Should(And(HaveLen(4), WithTransform(func(keys []rhtasv1.TufKeyStatus) string {
-				for _, k := range keys {
-					if k.Name == rhtasv1.TufKeyCTFE {
-						return k.SecretRef.Name
-					}
-				}
-				return ""
-			}, Equal("ctlog-sharding-config"))))
-		})
 
-		It("Refresh TUF repository with new CTlog public key", func(ctx SpecContext) {
-			tuf.RefreshTufRepository(ctx, cli, namespace.Name, s.Name)
+			Eventually(func(g Gomega) {
+				t := tuf.Get(ctx, cli, namespace.Name, s.Name)
+				g.Expect(t).ToNot(BeNil())
+				synced := meta.FindStatusCondition(t.Status.Conditions, tufConstants.TrustRootSynced)
+				g.Expect(synced).ToNot(BeNil())
+				g.Expect(synced.Status).To(Equal(metav1.ConditionTrue), "%s: %s", synced.Reason, synced.Message)
+				g.Expect(synced.ObservedGeneration).To(Equal(t.Generation))
+				g.Expect(t.Status.TrustRoot).ToNot(BeNil())
+				g.Expect(t.Status.TrustRoot.Published).ToNot(BeNil())
+				g.Expect(t.Status.TrustRoot.Published.Ctlog).To(ContainElement(HaveField("TargetName", targetName)))
+			}).Should(Succeed())
 		})
 
 		It("All components are running after sharding", func(ctx SpecContext) {

@@ -41,3 +41,21 @@ func getJobCondition(conditions []batchv1.JobCondition, condType batchv1.JobCond
 	}
 	return nil
 }
+
+func FindSuceededPods(ctx context.Context, c client.Client, job batchv1.Job) ([]corev1.Pod, error) {
+	podList := &corev1.PodList{}
+	err := c.List(ctx, podList, client.InNamespace(job.Namespace), client.MatchingLabels{
+		batchv1.ControllerUidLabel: string(job.UID),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	pods := []corev1.Pod{}
+	for _, pod := range podList.Items {
+		if pod.Status.Phase == corev1.PodSucceeded {
+			pods = append(pods, pod)
+		}
+	}
+	return pods, nil
+}
