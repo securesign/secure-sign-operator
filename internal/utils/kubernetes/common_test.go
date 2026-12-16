@@ -13,6 +13,7 @@ import (
 	"github.com/securesign/operator/internal/config"
 	testAction "github.com/securesign/operator/internal/testing/action"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -513,6 +514,81 @@ func TestApply(t *testing.T) {
 			tt.verify(g, cli, changed, err)
 		})
 	}
+}
+
+func TestApplyOwnedProtectsConcurrentWrites(t *testing.T) {
+	const manager = FieldManager + "/test"
+	key := client.ObjectKey{Namespace: "default", Name: "metrics"}
+	owner := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: "parent", UID: "parent-uid"}}
+	desired := func() *corev1ac.ConfigMapApplyConfiguration {
+		return corev1ac.ConfigMap(key.Name, key.Namespace).
+			WithOwnerReferences(metav1ac.OwnerReference().WithAPIVersion("v1").WithKind("ConfigMap").
+				WithName(owner.Name).WithUID(owner.UID).WithController(true)).
+			WithData(map[string]string{"value": "managed"})
+	}
+	userObject := func() *v1.ConfigMap {
+		return &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name},
+			Data: map[string]string{"value": "user"}}
+	}
+
+	t.Run("a concurrent create wins", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		apiClient := fake.NewClientBuilder().Build()
+		writer := interceptor.NewClient(apiClient, interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				g.Expect(c.Create(ctx, userObject())).To(gomega.Succeed())
+				return c.Create(ctx, obj, opts...)
+			},
+		})
+		err := ApplyOwned(t.Context(), WithFieldManager(writer, manager), apiClient, owner, userObject(), desired())
+		g.Expect(apierrors.IsAlreadyExists(err)).To(gomega.BeTrue(), "got %v", err)
+		live := &v1.ConfigMap{}
+		g.Expect(apiClient.Get(t.Context(), key, live)).To(gomega.Succeed())
+		g.Expect(live.OwnerReferences).To(gomega.BeEmpty())
+		g.Expect(live.Data).To(gomega.Equal(userObject().Data))
+	})
+
+	t.Run("apply rejects an ownership change after the read", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		owned := userObject()
+		owned.UID = "owned-uid"
+		owned.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(owner, v1.SchemeGroupVersion.WithKind("ConfigMap"))}
+		apiClient := fake.NewClientBuilder().WithObjects(owned).WithGlobalResourceVersionCounter().Build()
+		writer := interceptor.NewClient(apiClient, interceptor.Funcs{
+			Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+				existing := &v1.ConfigMap{}
+				g.Expect(c.Get(ctx, key, existing)).To(gomega.Succeed())
+				patch, ok := obj.(metav1.Object)
+				g.Expect(ok).To(gomega.BeTrue())
+				g.Expect(patch.GetUID()).To(gomega.Equal(existing.UID))
+				g.Expect(patch.GetResourceVersion()).To(gomega.Equal(existing.ResourceVersion))
+				existing.OwnerReferences = nil
+				existing.Data = userObject().Data
+				g.Expect(c.Update(ctx, existing)).To(gomega.Succeed())
+				return c.Apply(ctx, obj, opts...)
+			},
+		})
+		err := ApplyOwned(t.Context(), WithFieldManager(writer, manager), apiClient, owner, userObject(), desired())
+		g.Expect(apierrors.IsConflict(err)).To(gomega.BeTrue(), "got %v", err)
+		live := &v1.ConfigMap{}
+		g.Expect(apiClient.Get(t.Context(), key, live)).To(gomega.Succeed())
+		g.Expect(live.OwnerReferences).To(gomega.BeEmpty())
+		g.Expect(live.Data).To(gomega.Equal(userObject().Data))
+	})
+
+	t.Run("apply can prune fields from the initial create", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		apiClient := fake.NewClientBuilder().WithReturnManagedFields().Build()
+		cli := WithFieldManager(apiClient, manager)
+		g.Expect(ApplyOwned(t.Context(), cli, apiClient, owner, userObject(), desired())).To(gomega.Succeed())
+		next := desired()
+		next.Data = map[string]string{"other": "managed"}
+		g.Expect(ApplyOwned(t.Context(), cli, apiClient, owner, userObject(), next)).To(gomega.Succeed())
+		live := &v1.ConfigMap{}
+		g.Expect(apiClient.Get(t.Context(), key, live)).To(gomega.Succeed())
+		g.Expect(live.Data).To(gomega.Equal(next.Data))
+		g.Expect(metav1.IsControlledBy(live, owner)).To(gomega.BeTrue())
+	})
 }
 
 func hasFieldManager(managedFields []metav1.ManagedFieldsEntry, manager string) bool {

@@ -17,8 +17,11 @@ limitations under the License.
 package v1
 
 import (
+	"time"
+
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -83,9 +86,86 @@ type TufSpec struct {
 
 	// ConfigMap with additional bundle of trusted CA
 	// +optional
-	TrustedCA     *LocalObjectReference `json:"trustedCA,omitempty"`
+	TrustedCA *LocalObjectReference `json:"trustedCA,omitempty"`
+	// Expiration monitoring for the published repository.
+	// +optional
+	Monitoring    TufMonitoringConfig `json:"monitoring,omitempty"`
 	PodExtensions `json:",inline"`
 }
+
+// TufMonitoringConfig configures observability for the published TUF
+// repository. It follows the shape of [MonitoringConfig], but both switches
+// default to true, because the expiration alert ships out of the box.
+//
+// Deliberately no CEL rule rejecting serviceMonitor without metrics: the
+// defaults make both switches true whenever the object is present, and Go
+// struct fields are always serialized, so the Securesign controller writes
+// serviceMonitor:{} into every child Tuf. A rule would reject a Securesign that
+// only sets metrics.enabled=false and would block the child permanently.
+// [Tuf.ExpiryAlertingEnabled] makes metrics.enabled authoritative instead.
+type TufMonitoringConfig struct {
+	// Expiration metrics endpoint configuration.
+	// Controls whether the operator runs the read-only expiration exporter
+	// alongside the repository and exposes its internal metrics Service.
+	// +optional
+	Metrics TufMetricsConfig `json:"metrics,omitempty"`
+
+	// Prometheus ServiceMonitor configuration.
+	// Controls whether the operator creates the ServiceMonitor and the
+	// expiration PrometheusRule. Ignored when metrics are disabled, because
+	// there is then nothing to scrape.
+	// +optional
+	ServiceMonitor TufServiceMonitorConfig `json:"serviceMonitor,omitempty"`
+
+	// How long before a deadline the expiration warning becomes eligible to fire.
+	// The critical alert becomes eligible at the deadline. The warning and
+	// critical alerts each have a five-minute hold.
+	// Shorten this when a role is refreshed more often than the default window.
+	// +optional
+	// +default="720h"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1h')",message=Warning window must be at least 1 hour
+	ExpirationWarning *metav1.Duration `json:"expirationWarning,omitempty"`
+}
+
+// TufMetricsConfig configures the TUF expiration metrics endpoint.
+type TufMetricsConfig struct {
+	// Run the expiration exporter and expose its metrics Service. Defaults to true.
+	// +optional
+	// +default=true
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
+// TufServiceMonitorConfig configures the monitoring.coreos.com resources that
+// the operator derives from the expiration metrics.
+type TufServiceMonitorConfig struct {
+	// Create the ServiceMonitor and the expiration PrometheusRule. Defaults to true.
+	// +optional
+	// +default=true
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
+// ExpiryMetricsEnabled reports whether the expiration exporter should run.
+// Unlike [MonitoringConfig], an unset switch means enabled.
+func (t *Tuf) ExpiryMetricsEnabled() bool {
+	return ptr.Deref(t.Spec.Monitoring.Metrics.Enabled, true)
+}
+
+// ExpiryAlertingEnabled reports whether the operator should own the
+// ServiceMonitor and the PrometheusRule. Alerting needs the exporter.
+func (t *Tuf) ExpiryAlertingEnabled() bool {
+	return t.ExpiryMetricsEnabled() && ptr.Deref(t.Spec.Monitoring.ServiceMonitor.Enabled, true)
+}
+
+// ExpirationWarningWindow returns the configured warning lead time.
+func (t *Tuf) ExpirationWarningWindow() time.Duration {
+	if w := t.Spec.Monitoring.ExpirationWarning; w != nil && w.Duration > 0 {
+		return w.Duration
+	}
+	return DefaultExpirationWarning
+}
+
+// DefaultExpirationWarning matches the "expiring" threshold the TAS console uses.
+const DefaultExpirationWarning = 30 * 24 * time.Hour
 
 // TrustRootBinding identifies a component's service binding and, optionally, a
 // reference to the Secret holding its trust material (public key for

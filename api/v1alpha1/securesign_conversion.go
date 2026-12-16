@@ -154,6 +154,7 @@ func (src *Securesign) ConvertTo(dstRaw conversion.Hub) error { //nolint:gocyclo
 	dst.Spec.Tuf.ImagePullSecrets = restored.Spec.Tuf.ImagePullSecrets
 	dst.Spec.Tuf.Ingress.Annotations = restored.Spec.Tuf.Ingress.Annotations
 	dst.Spec.Tuf.TrustedCA = restored.Spec.Tuf.TrustedCA
+	dst.Spec.Tuf.Monitoring = restored.Spec.Tuf.Monitoring
 	dst.Spec.Tuf.PodExtensions = restored.Spec.Tuf.PodExtensions
 	restoreBindingRef(dst.Spec.Tuf.Rekor, restored.Spec.Tuf.Rekor)
 	if len(dst.Spec.Tuf.Fulcio) > 0 && len(restored.Spec.Tuf.Fulcio) > 0 {
