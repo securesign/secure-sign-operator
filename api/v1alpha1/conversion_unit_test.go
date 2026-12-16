@@ -310,6 +310,8 @@ func TestLegacySecuresignTufBindings(t *testing.T) {
 		SecretRef:        &rhtasv1.SecretKeySelector{LocalObjectReference: rhtasv1.LocalObjectReference{Name: "custom-keys"}, Key: "public"},
 		TargetName:       rhtasv1.TufKeyRekor,
 	}
+	want.Ctlog[0].ServiceReference = rhtasv1.ServiceReference{URL: "///custom-entry"}
+	want.Fulcio[0].ServiceReference = rhtasv1.ServiceReference{URL: legacy.Spec.Tuf.Fulcio.Address}
 	want.Tsa = nil
 	spec = hub.Spec.Tuf
 	got = rhtasv1.TrustRootSnapshot{Rekor: spec.Rekor, Ctlog: spec.Ctlog, Fulcio: spec.Fulcio, Tsa: spec.Tsa}
@@ -323,6 +325,36 @@ func TestLegacySecuresignTufBindings(t *testing.T) {
 	}
 	if diff := cmp.Diff(legacy.Spec.Tuf.Keys, roundTripped.Spec.Tuf.Keys); diff != "" {
 		t.Errorf("legacy TUF key selection changed on round-trip (-want +got):\n%s", diff)
+	}
+}
+
+func TestUnnamedV1TufBindingEditedThroughAlpha(t *testing.T) {
+	// 1.5.x stored the URL and secret without a targetName.
+	binding := rhtasv1.TrustRootBinding{
+		ServiceReference: rhtasv1.ServiceReference{URL: "https://old.example.com"},
+		SecretRef:        &rhtasv1.SecretKeySelector{LocalObjectReference: rhtasv1.LocalObjectReference{Name: "old-key"}, Key: "public"},
+	}
+	hub := &rhtasv1.Tuf{Spec: rhtasv1.TufSpec{Rekor: []rhtasv1.TrustRootBinding{binding}}}
+	spoke := &Tuf{}
+	if err := spoke.ConvertFrom(hub); err != nil {
+		t.Fatal(err)
+	}
+	wantKeys := []TufKey{{Name: rhtasv1.TufKeyRekor, SecretRef: &SecretKeySelector{LocalObjectReference: LocalObjectReference{Name: "old-key"}, Key: "public"}}}
+	if diff := cmp.Diff(wantKeys, spoke.Spec.Keys); diff != "" {
+		t.Errorf("alpha keys (-want +got):\n%s", diff)
+	}
+	if spoke.Spec.Rekor.Address != binding.URL {
+		t.Errorf("alpha Rekor address = %q, want %q", spoke.Spec.Rekor.Address, binding.URL)
+	}
+	spoke.Spec.Rekor.Address = "https://new.example.com"
+	spoke.Spec.Keys = []TufKey{{Name: rhtasv1.TufKeyRekor}}
+	updated := &rhtasv1.Tuf{}
+	if err := spoke.ConvertTo(updated); err != nil {
+		t.Fatal(err)
+	}
+	want := []rhtasv1.TrustRootBinding{{ServiceReference: rhtasv1.ServiceReference{URL: spoke.Spec.Rekor.Address}, TargetName: rhtasv1.TufKeyRekor}}
+	if diff := cmp.Diff(want, updated.Spec.Rekor); diff != "" {
+		t.Errorf("v1 bindings after alpha edit (-want +got):\n%s", diff)
 	}
 }
 

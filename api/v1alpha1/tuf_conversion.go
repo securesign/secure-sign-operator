@@ -67,21 +67,29 @@ func restoreTufBindings(src *TufSpec, dst, restored *rhtasv1.TufSpec) {
 // and an explicit new key is appended.
 func restoreBindings[B interface{ GetName() string }](legacy, saved []B, legacyName string, dropDefault bool, restore func(B, B) B) []B {
 	var out []B
-	matched := false
-	for _, binding := range saved {
-		if binding.GetName() != legacyName {
+	idx := alphaBindingIndex(saved, legacyName)
+	for i, binding := range saved {
+		if i != idx {
 			out = append(out, binding)
 			continue
 		}
 		if len(legacy) > 0 {
 			out = append(out, restore(legacy[0], binding))
-			matched = true
 		}
 	}
-	if !matched && !dropDefault {
+	if idx < 0 && !dropDefault {
 		out = append(out, legacy...)
 	}
 	return out
+}
+
+// A singleton stored by the previous v1 release has no targetName. It still
+// occupies the same alpha slot when reading it and when merging an alpha edit.
+func alphaBindingIndex[B interface{ GetName() string }](bindings []B, name string) int {
+	if len(bindings) == 1 && bindings[0].GetName() == "" {
+		return 0
+	}
+	return slices.IndexFunc(bindings, func(b B) bool { return b.GetName() == name })
 }
 
 func restoreBinding(spoke, restored rhtasv1.TrustRootBinding) rhtasv1.TrustRootBinding {
@@ -197,14 +205,14 @@ func Convert_v1_TufSpec_To_v1alpha1_TufSpec(in *rhtasv1.TufSpec, out *TufSpec, s
 
 	// v1alpha1 has a single slot per component. Populate it only from the
 	// legacy-named binding; differently named keys stay annotation-only.
-	if i := slices.IndexFunc(in.Rekor, func(b rhtasv1.TrustRootBinding) bool { return b.TargetName == rhtasv1.TufKeyRekor }); i >= 0 {
+	if i := alphaBindingIndex(in.Rekor, rhtasv1.TufKeyRekor); i >= 0 {
 		if err := serviceReferenceToAddressPort(&in.Rekor[i].ServiceReference, &out.Rekor.Address, &out.Rekor.Port); err != nil {
 			return err
 		}
 		keys = append(keys, TufKey{Name: rhtasv1.TufKeyRekor, SecretRef: convertSecretKeySelectorFrom(in.Rekor[i].SecretRef)})
 	}
 
-	if i := slices.IndexFunc(in.Ctlog, func(b rhtasv1.TrustRootBinding) bool { return b.TargetName == rhtasv1.TufKeyCTFE }); i >= 0 {
+	if i := alphaBindingIndex(in.Ctlog, rhtasv1.TufKeyCTFE); i >= 0 {
 		if in.Ctlog[i].URL != "" {
 			base, prefix, err := splitURLPath(in.Ctlog[i].URL)
 			if err != nil {
@@ -221,14 +229,14 @@ func Convert_v1_TufSpec_To_v1alpha1_TufSpec(in *rhtasv1.TufSpec, out *TufSpec, s
 		keys = append(keys, TufKey{Name: rhtasv1.TufKeyCTFE, SecretRef: convertSecretKeySelectorFrom(in.Ctlog[i].SecretRef)})
 	}
 
-	if i := slices.IndexFunc(in.Fulcio, func(b rhtasv1.TrustRootBindingWithOIDC) bool { return b.TargetName == rhtasv1.TufKeyFulcio }); i >= 0 {
+	if i := alphaBindingIndex(in.Fulcio, rhtasv1.TufKeyFulcio); i >= 0 {
 		if err := serviceReferenceToAddressPort(&in.Fulcio[i].ServiceReference, &out.Fulcio.Address, &out.Fulcio.Port); err != nil {
 			return err
 		}
 		keys = append(keys, TufKey{Name: rhtasv1.TufKeyFulcio, SecretRef: convertSecretKeySelectorFrom(in.Fulcio[i].SecretRef)})
 	}
 
-	if i := slices.IndexFunc(in.Tsa, func(b rhtasv1.TrustRootBinding) bool { return b.TargetName == rhtasv1.TufKeyTSA }); i >= 0 {
+	if i := alphaBindingIndex(in.Tsa, rhtasv1.TufKeyTSA); i >= 0 {
 		if err := serviceReferenceToAddressPort(&in.Tsa[i].ServiceReference, &out.Tsa.Address, &out.Tsa.Port); err != nil {
 			return err
 		}

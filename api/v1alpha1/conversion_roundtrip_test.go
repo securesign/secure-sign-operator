@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	rhtasv1 "github.com/securesign/operator/api/v1"
 	utilconversion "github.com/securesign/operator/internal/conversion"
 	"github.com/securesign/operator/internal/migration"
@@ -296,15 +297,6 @@ func securesignFuzzerFuncs(_ runtimeserializer.CodecFactory) []interface{} {
 			s.Spec.Ctlog.PrivateKeyPasswordRef = nil
 			// ServerConfigRef is deprecated in favor of spec.sharding; it has no roundtrip path.
 			s.Spec.Ctlog.ServerConfigRef = nil
-			// Generated TUF endpoints round-trip when paired with explicit trust material.
-			// TestLegacySecuresignTufBindings covers conversion to sibling refs.
-			for i := range s.Spec.Tuf.Keys {
-				key := &s.Spec.Tuf.Keys[i]
-				if key.SecretRef == nil {
-					key.SecretRef = &SecretKeySelector{}
-					c.FillNoCustom(key.SecretRef)
-				}
-			}
 		},
 	}
 }
@@ -703,6 +695,47 @@ func TestTufConversion(t *testing.T) {
 			tsaServiceFuzzerFuncs,
 		},
 	}))
+}
+
+func TestTufDefaultedKeysRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rekor []rhtasv1.TrustRootBinding
+	}{
+		{name: "empty"},
+		{name: "v1-only Rekor binding", rekor: []rhtasv1.TrustRootBinding{{
+			TargetName:       "rekor-prod.pub",
+			ServiceReference: rhtasv1.ServiceReference{URL: "https://rekor.example.com"},
+		}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := &rhtasv1.Tuf{Spec: rhtasv1.TufSpec{Rekor: tc.rekor}}
+			original.Spec.SetDefaults()
+			alpha := &Tuf{}
+			if err := alpha.ConvertFrom(original.DeepCopy()); err != nil {
+				t.Fatal(err)
+			}
+			if len(alpha.Spec.Keys) != 0 {
+				t.Fatalf("expected no visible alpha keys, got %v", alpha.Spec.Keys)
+			}
+
+			// An alpha update omits the empty keys list. The CRD supplies these defaults.
+			alpha.Spec.Keys = []TufKey{
+				{Name: rhtasv1.TufKeyRekor},
+				{Name: rhtasv1.TufKeyCTFE},
+				{Name: rhtasv1.TufKeyFulcio},
+				{Name: rhtasv1.TufKeyTSA},
+			}
+			alpha.Spec.Ctlog.Prefix = v1alpha1Prefix
+			restored := &rhtasv1.Tuf{}
+			if err := alpha.ConvertTo(restored); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(original.Spec, restored.Spec); diff != "" {
+				t.Errorf("v1 spec after round trip (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 func TestTimestampAuthorityConversion(t *testing.T) {

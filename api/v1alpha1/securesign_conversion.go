@@ -100,19 +100,7 @@ func (src *Securesign) ConvertTo(dstRaw conversion.Hub) error { //nolint:gocyclo
 	if ok, err := utilconversion.UnmarshalData(src, restored); err != nil {
 		return err
 	} else if !ok {
-		// set explicit bindings and bypass the autoloading
-		if len(dst.Spec.Tuf.Ctlog) == 1 && dst.Spec.Tuf.Ctlog[0].SecretRef == nil {
-			dst.Spec.Tuf.Ctlog[0].ServiceReference = rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: dst.Name, Namespace: dst.Namespace}, URL: ""}
-		}
-		if len(dst.Spec.Tuf.Rekor) == 1 && dst.Spec.Tuf.Rekor[0].SecretRef == nil {
-			dst.Spec.Tuf.Rekor[0].ServiceReference = rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: dst.Name, Namespace: dst.Namespace}, URL: ""}
-		}
-		if len(dst.Spec.Tuf.Fulcio) == 1 && dst.Spec.Tuf.Fulcio[0].SecretRef == nil {
-			dst.Spec.Tuf.Fulcio[0].ServiceReference = rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: dst.Name, Namespace: dst.Namespace}, URL: ""}
-		}
-		if len(dst.Spec.Tuf.Tsa) == 1 && dst.Spec.Tuf.Tsa[0].SecretRef == nil && dst.Spec.TimestampAuthority != nil {
-			dst.Spec.Tuf.Tsa[0].ServiceReference = rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: dst.Name, Namespace: dst.Namespace}, URL: ""}
-		}
+		dst.ReplaceLegacyTufAutodiscovery()
 		return nil
 	}
 	dst.Spec.Fulcio.ImagePullSecrets = restored.Spec.Fulcio.ImagePullSecrets

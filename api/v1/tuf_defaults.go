@@ -8,6 +8,49 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+const targetNameFormat = time.DateOnly + "t1504z"
+
+// setLegacyTargetNames preserves the legacy target names of unchanged bindings.
+func (s *TufSpec) setLegacyTargetNames(previous *TufSpec) {
+	if i := legacyBindingIndex(s.Ctlog, previous.Ctlog); i >= 0 {
+		s.Ctlog[i].TargetName = TufKeyCTFE
+	}
+	if i := legacyBindingIndex(s.Fulcio, previous.Fulcio); i >= 0 {
+		s.Fulcio[i].TargetName = TufKeyFulcio
+	}
+	if i := legacyBindingIndex(s.Rekor, previous.Rekor); i >= 0 {
+		s.Rekor[i].TargetName = TufKeyRekor
+	}
+	if i := legacyBindingIndex(s.Tsa, previous.Tsa); i >= 0 {
+		s.Tsa[i].TargetName = TufKeyTSA
+	}
+}
+
+// legacyBindingIndex matches an unnamed binding by its service and Secret reference.
+func legacyBindingIndex[B interface{ GetTrustRootBinding() TrustRootBinding }](bindings, previous []B) int {
+	if len(previous) != 1 {
+		return -1
+	}
+	old := previous[0].GetTrustRootBinding()
+	// Bindings stored by 1.5.x had no targetName. Clearing a stored name uses the normal default.
+	if old.TargetName != "" {
+		return -1
+	}
+
+	match := -1
+	for i, binding := range bindings {
+		incoming := binding.GetTrustRootBinding()
+		if incoming.TargetName == "" && incoming.URL == old.URL &&
+			ptr.Equal(incoming.Ref, old.Ref) && ptr.Equal(incoming.SecretRef, old.SecretRef) {
+			if match >= 0 {
+				return -1
+			}
+			match = i
+		}
+	}
+	return match
+}
+
 func (s *TufSpec) SetDefaults() {
 	s.PodRequirements.SetDefaults()
 	s.PodExtensions.SetDefaults()
@@ -21,6 +64,10 @@ func (s *TufSpec) SetDefaults() {
 	}
 	s.Pvc.SetDefaults()
 
+	s.setBindingDefaults()
+}
+
+func (s *TufSpec) setBindingDefaults() {
 	for i := range s.Ctlog {
 		s.Ctlog[i].SetDefaults(TufKeyCTFE)
 	}
@@ -50,11 +97,11 @@ func (s *TrustRootBinding) SetDefaults(componentKey string) {
 	case s.Ref != nil && s.Ref.Name != "":
 		s.TargetName = injectSuffix(componentKey, s.Ref.Name)
 		if s.ValidFor != nil && s.ValidFor.Start != nil {
-			s.TargetName = injectSuffix(s.TargetName, s.ValidFor.Start.Format(time.DateOnly))
+			s.TargetName = injectSuffix(s.TargetName, s.ValidFor.Start.Format(targetNameFormat))
 		}
 	default:
 		if s.ValidFor != nil && s.ValidFor.Start != nil {
-			s.TargetName = injectSuffix(componentKey, s.ValidFor.Start.Format(time.DateOnly))
+			s.TargetName = injectSuffix(componentKey, s.ValidFor.Start.Format(targetNameFormat))
 		} else {
 			s.TargetName = componentKey
 		}

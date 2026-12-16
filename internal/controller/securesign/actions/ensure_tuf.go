@@ -56,6 +56,7 @@ func (i tufAction) Handle(ctx context.Context, instance *rhtasv1.Securesign) *ac
 		ensure.Labels[*rhtasv1.Tuf](slices.Collect(maps.Keys(l)), l),
 		ensure.Annotations[*rhtasv1.Tuf](annotations.InheritableAnnotations, instance.Annotations),
 		func(object *rhtasv1.Tuf) error {
+			instance.SetLegacyTufBindings(instance)
 			instance.SetDefaults()
 			spec := instance.Spec.Tuf.DeepCopy()
 			spec.SetDefaults()

@@ -112,7 +112,7 @@ func refAccess(ns string, p *field.Path, verb, resource string, ref *ServiceRefe
 }
 
 func (s *TufSpec) accessChecks(ns string, p *field.Path) []accessCheck {
-	var out []accessCheck
+	out := make([]accessCheck, 0, len(s.Fulcio)+len(s.Rekor)+len(s.Ctlog)+len(s.Tsa))
 	for i := range s.Fulcio {
 		out = append(out, refAccess(ns, p.Child("fulcio").Index(i), "get", resFulcios, s.Fulcio[i].Ref)...)
 	}
@@ -122,10 +122,8 @@ func (s *TufSpec) accessChecks(ns string, p *field.Path) []accessCheck {
 	for i := range s.Ctlog {
 		out = append(out, refAccess(ns, p.Child("ctlog").Index(i), "get", resCtlogs, s.Ctlog[i].Ref)...)
 	}
-	if s.Tsa != nil {
-		for i := range *s.Tsa {
-			out = append(out, refAccess(ns, p.Child("tsa").Index(i), "get", resTimestampAuthorities, (*s.Tsa)[i].Ref)...)
-		}
+	for i := range s.Tsa {
+		out = append(out, refAccess(ns, p.Child("tsa").Index(i), "get", resTimestampAuthorities, s.Tsa[i].Ref)...)
 	}
 	return out
 }

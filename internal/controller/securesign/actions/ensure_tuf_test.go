@@ -51,3 +51,28 @@ func TestTufActionDefaultsMissingBindings(t *testing.T) {
 	g.Expect(c.Get(t.Context(), key, child)).To(Succeed())
 	g.Expect(child.ResourceVersion).To(Equal(version))
 }
+
+func TestTufActionPreservesLegacyTargetNames(t *testing.T) {
+	g := NewWithT(t)
+	parent := &rhtasv1.Securesign{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "tas"},
+		Spec: rhtasv1.SecuresignSpec{Tuf: rhtasv1.TufSpec{
+			Rekor: []rhtasv1.TrustRootBinding{{ServiceReference: rhtasv1.ServiceReference{
+				Ref: &rhtasv1.ServiceReferenceRef{Name: "prod", Namespace: "tas"},
+			}}},
+		}},
+	}
+	child := &rhtasv1.Tuf{ObjectMeta: parent.ObjectMeta, Spec: *parent.Spec.Tuf.DeepCopy()}
+	c := testAction.FakeClientBuilder().WithObjects(parent, child).WithStatusSubresource(parent, child).Build()
+	a := testAction.PrepareAction(c, NewTufAction())
+	key := client.ObjectKeyFromObject(parent)
+
+	a.Handle(t.Context(), parent.DeepCopy())
+	g.Expect(c.Get(t.Context(), key, child)).To(Succeed())
+	g.Expect(child.Spec.Rekor[0].TargetName).To(Equal(rhtasv1.TufKeyRekor))
+
+	version := child.ResourceVersion
+	a.Handle(t.Context(), parent.DeepCopy())
+	g.Expect(c.Get(t.Context(), key, child)).To(Succeed())
+	g.Expect(child.ResourceVersion).To(Equal(version))
+}

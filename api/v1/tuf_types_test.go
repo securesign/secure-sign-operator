@@ -2,6 +2,7 @@ package v1
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -10,6 +11,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -36,6 +38,29 @@ var _ = Describe("TUF", func() {
 
 			fetched.Spec.Port = 8080
 			Expect(k8sClient.Update(context.Background(), fetched)).To(Succeed())
+		})
+
+		It("defaults a stored target name when server-side apply removes it", func() {
+			manifest := generateMinimalTuf("tuf-reapply")
+			manifest.SetGroupVersionKind(GroupVersion.WithKind("Tuf"))
+			manifest.Spec.Rekor = []TrustRootBinding{{ServiceReference: ServiceReference{
+				Ref: &ServiceReferenceRef{Name: "prod", Namespace: manifest.Namespace},
+			}}}
+			stored := generateMinimalTuf(manifest.Name)
+			owner := client.FieldOwner("tuf-reapply")
+			apply := func(name string) {
+				GinkgoHelper()
+				manifest.Spec.Rekor[0].TargetName = name
+				raw, err := json.Marshal(manifest)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Patch(ctx, stored, client.RawPatch(types.ApplyPatchType, raw), owner)).To(Succeed())
+			}
+			apply(TufKeyRekor)
+			Expect(stored.Spec.Rekor[0].TargetName).To(Equal(TufKeyRekor))
+			Expect(k8sClient.Patch(ctx, stored, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"port":8080}}`)))).To(Succeed())
+			Expect(stored.Spec.Rekor[0].TargetName).To(Equal(TufKeyRekor))
+			apply("")
+			Expect(stored.Spec.Rekor[0].TargetName).To(Equal("rekor-prod.pub"))
 		})
 
 		It("can be deleted", func() {
