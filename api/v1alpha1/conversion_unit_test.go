@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	rhtasv1 "github.com/securesign/operator/api/v1"
@@ -39,6 +40,43 @@ func stripConversionData(obj metav1.Object) {
 		a = nil
 	}
 	obj.SetAnnotations(a)
+}
+
+func TestTufMetadataConversion(t *testing.T) {
+	metadata := &rhtasv1.TufMetadataConfig{
+		RoleAutoRefresh: true,
+		Timestamp: &rhtasv1.TufRoleConfig{
+			ExpirationPolicy: &metav1.Duration{Duration: 24 * time.Hour},
+			RefreshInterval:  &metav1.Duration{Duration: 12 * time.Hour},
+		},
+	}
+	t.Run("Tuf", func(t *testing.T) {
+		hub := &rhtasv1.Tuf{Spec: rhtasv1.TufSpec{Metadata: metadata}}
+		spoke, restored := &Tuf{}, &rhtasv1.Tuf{}
+		if err := spoke.ConvertFrom(hub); err != nil {
+			t.Fatal(err)
+		}
+		if err := spoke.ConvertTo(restored); err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(metadata, restored.Spec.Metadata); diff != "" {
+			t.Errorf("metadata changed during conversion (-want +got):\n%s", diff)
+		}
+	})
+	t.Run("Securesign", func(t *testing.T) {
+		hub := &rhtasv1.Securesign{}
+		hub.Spec.Tuf.Metadata = metadata
+		spoke, restored := &Securesign{}, &rhtasv1.Securesign{}
+		if err := spoke.ConvertFrom(hub); err != nil {
+			t.Fatal(err)
+		}
+		if err := spoke.ConvertTo(restored); err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(metadata, restored.Spec.Tuf.Metadata); diff != "" {
+			t.Errorf("metadata changed during conversion (-want +got):\n%s", diff)
+		}
+	})
 }
 
 // conversionTestCase defines a single conversion test case.

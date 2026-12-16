@@ -42,6 +42,9 @@ type TufSpec struct {
 	// Secret object reference that will hold you repository root keys. This parameter will be used only with operator-managed repository.
 	// +optional
 	RootKeySecretRef *LocalObjectReference `json:"rootKeySecretRef,omitempty"`
+	// Metadata configures signing and scheduled renewal of repository metadata.
+	// +optional
+	Metadata *TufMetadataConfig `json:"metadata,omitempty"`
 	// Pvc configuration of the persistent storage claim for deployment in the cluster.
 	// You can use ReadWriteOnce accessMode if you don't have suitable storage provider but your deployment will not support HA mode
 	// +optional
@@ -85,6 +88,52 @@ type TufSpec struct {
 	// +optional
 	TrustedCA     *LocalObjectReference `json:"trustedCA,omitempty"`
 	PodExtensions `json:",inline"`
+}
+
+// TufMetadataConfig configures signing and scheduled renewal of repository metadata.
+type TufMetadataConfig struct {
+	// RoleAutoRefresh enables periodic checks for metadata that is due for renewal.
+	// +optional
+	RoleAutoRefresh bool `json:"roleAutoRefresh,omitempty"`
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="!has(self.expirationPolicy) || !has(self.refreshInterval) || duration(self.expirationPolicy) - duration(self.refreshInterval) >= duration('72h')",message="set refreshInterval to a positive duration no greater than expirationPolicy minus 72h. Increase expirationPolicy if it is 72h or less."
+	Root *TufRoleConfig `json:"root,omitempty"`
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="!has(self.expirationPolicy) || !has(self.refreshInterval) || duration(self.expirationPolicy) - duration(self.refreshInterval) >= duration('72h')",message="set refreshInterval to a positive duration no greater than expirationPolicy minus 72h. Increase expirationPolicy if it is 72h or less."
+	Targets *TufRoleConfig `json:"targets,omitempty"`
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="!has(self.expirationPolicy) || !has(self.refreshInterval) || duration(self.expirationPolicy) - duration(self.refreshInterval) >= duration('72h')",message="set refreshInterval to a positive duration no greater than expirationPolicy minus 72h. Increase expirationPolicy if it is 72h or less."
+	Snapshot *TufRoleConfig `json:"snapshot,omitempty"`
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="!has(self.expirationPolicy) || duration(self.expirationPolicy) >= duration('24h')",message="timestamp expirationPolicy must be at least 24h"
+	// +kubebuilder:validation:XValidation:rule="!has(self.expirationPolicy) || !has(self.refreshInterval) || duration(self.expirationPolicy) - duration(self.refreshInterval) >= duration('3h')",message="set refreshInterval to a positive duration no greater than expirationPolicy minus 3h."
+	Timestamp *TufRoleConfig `json:"timestamp,omitempty"` //nolint:kubeapilinter // Timestamp is the standard TUF role name.
+}
+
+// +kubebuilder:validation:XValidation:rule="!has(self.expirationPolicy) || !has(self.refreshInterval) || duration(self.refreshInterval) < duration(self.expirationPolicy)",message="refreshInterval must be shorter than expirationPolicy; update refreshInterval when changing expirationPolicy"
+type TufRoleConfig struct {
+	// ExpirationPolicy is the validity period to assign when renewing the role.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="expirationPolicy must be a positive duration"
+	ExpirationPolicy *metav1.Duration `json:"expirationPolicy,omitempty"`
+	// RefreshInterval is how long after issuance the role becomes due for renewal.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="refreshInterval must be a positive duration"
+	RefreshInterval *metav1.Duration `json:"refreshInterval,omitempty"`
+	// Signer selects an authorized signing key for the role.
+	// +optional
+	Signer *TufSigner `json:"signer,omitempty"`
+}
+
+// +kubebuilder:validation:XValidation:rule="has(self.keyRef) != has(self.kms)",message="signer must set exactly one of keyRef or kms"
+// +kubebuilder:validation:XValidation:rule="!has(self.kms) || self.kms.keyResource.startsWith('hashivault://')",message="TUF KMS signers must use a hashivault:// URI"
+type TufSigner struct {
+	// +optional
+	KeyRef *SecretKeySelector `json:"keyRef,omitempty"`
+	// +optional
+	Kms *KMS `json:"kms,omitempty"`
+	// +optional
+	Auth *Auth `json:"auth,omitempty"`
 }
 
 // TrustRootBinding identifies a component's service binding and, optionally, a

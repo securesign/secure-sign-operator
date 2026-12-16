@@ -3,20 +3,49 @@ package v1
 import (
 	"context"
 	"math"
+	"reflect"
+	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	admissionv1 "k8s.io/api/admission/v1"
 	_ "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
 var _ = Describe("TUF", func() {
 
 	Context("TufSpec", func() {
+		It("defaults refresh timing and rejects a timestamp policy that leaves too little time to refresh", func() {
+			created := generateMinimalTuf("tuf-refresh-policy")
+			created.Spec.Metadata = &TufMetadataConfig{RoleAutoRefresh: true, Timestamp: &TufRoleConfig{
+				ExpirationPolicy: &metav1.Duration{Duration: 24 * time.Hour},
+			}}
+			Expect(k8sClient.Create(context.Background(), created)).To(Succeed())
+			Expect(created.Spec.Metadata.Timestamp.RefreshInterval.Duration).To(Equal(12 * time.Hour))
+			created.Spec.Metadata.Timestamp.RefreshInterval.Duration = 23 * time.Hour
+			Expect(k8sClient.Update(context.Background(), created)).
+				To(MatchError(ContainSubstring("set refreshInterval to a positive duration no greater than expirationPolicy minus 3h")))
+		})
+
+		It("explains how to correct a defaulted refresh interval that leaves too little time", func() {
+			created := generateMinimalTuf("tuf-short-root-policy")
+			created.Spec.Metadata = &TufMetadataConfig{RoleAutoRefresh: true, Root: &TufRoleConfig{
+				ExpirationPolicy: &metav1.Duration{Duration: 100 * time.Hour},
+			}}
+			Expect(k8sClient.Create(context.Background(), created)).
+				To(MatchError(ContainSubstring("set refreshInterval to a positive duration no greater than expirationPolicy minus 72h")))
+
+			created.Spec.Metadata.Root.RefreshInterval = &metav1.Duration{Duration: 28 * time.Hour}
+			Expect(k8sClient.Create(context.Background(), created)).To(Succeed())
+		})
+
 		It("can be created", func() {
 			created := generateMinimalTuf("tuf-create")
 			Expect(k8sClient.Create(context.Background(), created)).To(Succeed())
@@ -285,6 +314,115 @@ var _ = Describe("TUF", func() {
 		})
 	})
 })
+
+func TestTufMetadataDefaultsOnCreate(t *testing.T) {
+	ctx := admission.NewContextWithRequest(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{Operation: admissionv1.Create},
+	})
+	spec := TufSpec{
+		RootKeySecretRef: &LocalObjectReference{Name: "custom-tuf-keys"},
+		Metadata: &TufMetadataConfig{
+			RoleAutoRefresh: true,
+			Timestamp:       &TufRoleConfig{ExpirationPolicy: &metav1.Duration{Duration: 24 * time.Hour}},
+		},
+	}
+	tuf := &Tuf{Spec: *spec.DeepCopy()}
+	if err := (&TufDefaulter{}).Default(ctx, tuf); err != nil {
+		t.Fatal(err)
+	}
+	securesign := &Securesign{}
+	securesign.Spec.Tuf = spec
+	if err := (&SecuresignDefaulter{}).Default(ctx, securesign); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(tuf.Spec.Metadata, securesign.Spec.Tuf.Metadata) {
+		t.Fatal("Tuf and Securesign admission must default metadata equally")
+	}
+	metadata := tuf.Spec.Metadata
+	const week = 7 * 24 * time.Hour
+	for _, entry := range []struct {
+		role     *TufRoleConfig
+		key      string
+		policy   time.Duration
+		interval time.Duration
+	}{
+		{metadata.Root, "root.pem", 52 * week, 39 * week},
+		{metadata.Targets, "targets.pem", 52 * week, 48 * week},
+		{metadata.Snapshot, "snapshot.pem", 52 * week, 48 * week},
+		{metadata.Timestamp, "timestamp.pem", 24 * time.Hour, 12 * time.Hour},
+	} {
+		if got := entry.role.Signer.KeyRef; got.Name != "custom-tuf-keys" || got.Key != entry.key {
+			t.Errorf("%s signer = %+v", entry.key, got)
+		}
+		if entry.role.ExpirationPolicy.Duration != entry.policy || entry.role.RefreshInterval.Duration != entry.interval {
+			t.Errorf("%s defaults = %v / %v", entry.key, entry.role.ExpirationPolicy, entry.role.RefreshInterval)
+		}
+	}
+	tuf.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: GroupVersion.String(),
+		Kind:       "Securesign",
+		Name:       "owner",
+		Controller: ptr.To(true),
+	}}
+	tuf.Spec.Metadata = &TufMetadataConfig{RoleAutoRefresh: true}
+	if err := (&TufDefaulter{}).Default(ctx, tuf); err != nil {
+		t.Fatal(err)
+	}
+	if tuf.Spec.Metadata.Timestamp != nil {
+		t.Fatal("the child webhook must leave metadata defaulting to its Securesign owner")
+	}
+}
+
+func TestTufMetadataDefaultsOnUpdate(t *testing.T) {
+	ctx := admission.NewContextWithRequest(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{Operation: admissionv1.Update},
+	})
+	tuf := &Tuf{}
+	if err := (&TufDefaulter{}).Default(ctx, tuf); err != nil {
+		t.Fatal(err)
+	}
+	if tuf.Spec.Metadata != nil {
+		t.Fatal("an existing resource without refresh configuration must retain an empty metadata spec")
+	}
+	tuf.Spec.Metadata = &TufMetadataConfig{RoleAutoRefresh: true}
+	if err := (&TufDefaulter{}).Default(ctx, tuf); err != nil {
+		t.Fatal(err)
+	}
+	if tuf.Spec.Metadata.Root.Signer != nil || tuf.Spec.Metadata.Timestamp.Signer != nil {
+		t.Fatal("enabling refresh on an existing resource must not add signers")
+	}
+	if tuf.Spec.Metadata.Timestamp.ExpirationPolicy == nil || tuf.Spec.Metadata.Timestamp.RefreshInterval == nil {
+		t.Fatal("enabling refresh must persist the timing defaults")
+	}
+}
+
+func TestLegacyCreateSkipsTufMetadataDefaults(t *testing.T) {
+	req := admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation:   admissionv1.Create,
+			RequestKind: &metav1.GroupVersionKind{Group: GroupVersion.Group, Version: "v1alpha1", Kind: "Tuf"},
+		},
+	}
+	tuf := &Tuf{}
+	if err := (&TufDefaulter{}).Default(admission.NewContextWithRequest(context.Background(), req), tuf); err != nil {
+		t.Fatal(err)
+	}
+	if tuf.Spec.Metadata != nil || tuf.Spec.RootKeySecretRef == nil {
+		t.Fatalf("expected legacy Tuf defaults, got metadata %+v, root key Secret %+v", tuf.Spec.Metadata, tuf.Spec.RootKeySecretRef)
+	}
+
+	req.RequestKind = &metav1.GroupVersionKind{Group: GroupVersion.Group, Version: "v1alpha1", Kind: "Securesign"}
+	securesign := &Securesign{}
+	if err := (&SecuresignDefaulter{}).Default(admission.NewContextWithRequest(context.Background(), req), securesign); err != nil {
+		t.Fatal(err)
+	}
+	if securesign.Spec.Tuf.Metadata != nil {
+		t.Fatalf("expected no metadata defaults on legacy Securesign, got %+v", securesign.Spec.Tuf.Metadata)
+	}
+	if len(securesign.Spec.Tuf.Rekor) != 1 || securesign.Spec.Tuf.Rekor[0].Ref == nil {
+		t.Fatal("expected the default Rekor binding on legacy Securesign")
+	}
+}
 
 func generateMinimalTuf(name string) *Tuf {
 	return &Tuf{
