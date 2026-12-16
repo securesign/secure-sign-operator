@@ -56,20 +56,10 @@ func (i tufAction) Handle(ctx context.Context, instance *rhtasv1.Securesign) *ac
 		ensure.Labels[*rhtasv1.Tuf](slices.Collect(maps.Keys(l)), l),
 		ensure.Annotations[*rhtasv1.Tuf](annotations.InheritableAnnotations, instance.Annotations),
 		func(object *rhtasv1.Tuf) error {
-			defaulted := instance.Spec.Tuf.DeepCopy()
-			defaulted.SetDefaults()
-			object.Spec = *defaulted
-			// Auto-wire CTlog binding if not explicitly set.
-			// CTlog is always required; the Ref must point to the CTlog resource
-			// so TUF's watch can trigger reconciliation when CTlog status changes.
-			// ref and url are mutually exclusive, so clear URL when setting Ref.
-			if len(object.Spec.Ctlog) > 0 && object.Spec.Ctlog[0].Ref == nil && object.Spec.Ctlog[0].URL != "" {
-				object.Spec.Ctlog[0].Ref = &rhtasv1.ServiceReferenceRef{
-					Name:      instance.Name,
-					Namespace: instance.Namespace,
-				}
-				object.Spec.Ctlog[0].URL = ""
-			}
+			instance.SetDefaults()
+			spec := instance.Spec.Tuf.DeepCopy()
+			spec.SetDefaults()
+			object.Spec = *spec
 			return nil
 		},
 	); err != nil {

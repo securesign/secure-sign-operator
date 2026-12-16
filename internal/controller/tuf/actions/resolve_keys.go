@@ -46,7 +46,13 @@ func (i resolveKeysAction) Handle(ctx context.Context, instance *rhtasv1.Tuf) *a
 	autodiscoveredData := make(map[string][]byte)
 	resolvedKeys := make([]rhtasv1.TufKeyStatus, 0, 4)
 
-	for _, key := range trustroot.ActiveKeys(instance) {
+	// trustroot.ActiveKeys does not support autoloading but keep this logic for backward compatibility before migration to the declarative model.
+	keys := []trustroot.ComponentKey{trustroot.Rekor, trustroot.CTFE, trustroot.Fulcio}
+	if instance.Spec.Tsa != nil {
+		keys = append(keys, trustroot.TSA)
+	}
+
+	for _, key := range keys {
 		var (
 			resolved  trustroot.Resolved
 			err       error

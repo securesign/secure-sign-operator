@@ -17730,6 +17730,12 @@ spec:
                           - name
                           type: object
                           x-kubernetes-map-type: atomic
+                        targetName:
+                          description: |-
+                            TargetName is the name of this binding's TUF target.
+                            Optional for compatibility with pre-existing bindings; the defaulting
+                            webhook fills the component default when unset.
+                          type: string
                         url:
                           description: |-
                             Direct URL for an external or cross-namespace service.
@@ -17737,6 +17743,22 @@ spec:
                           maxLength: 2048
                           minLength: 1
                           type: string
+                        validFor:
+                          description: ValidFor is the validity interval of this binding's
+                            trust material.
+                          properties:
+                            end:
+                              description: RFC3339 timestamp when this binding's trust
+                                material expires.
+                              format: date-time
+                              type: string
+                            start:
+                              description: RFC3339 timestamp when this binding's trust
+                                material becomes valid. Defaults to the time when
+                                the binding is added to the trust root.
+                              format: date-time
+                              type: string
+                          type: object
                       type: object
                       x-kubernetes-validations:
                       - message: ref and secretRef are mutually exclusive
@@ -17803,6 +17825,12 @@ spec:
                           - name
                           type: object
                           x-kubernetes-map-type: atomic
+                        targetName:
+                          description: |-
+                            TargetName is the name of this binding's TUF target.
+                            Optional for compatibility with pre-existing bindings; the defaulting
+                            webhook fills the component default when unset.
+                          type: string
                         url:
                           description: |-
                             Direct URL for an external or cross-namespace service.
@@ -17810,6 +17838,22 @@ spec:
                           maxLength: 2048
                           minLength: 1
                           type: string
+                        validFor:
+                          description: ValidFor is the validity interval of this binding's
+                            trust material.
+                          properties:
+                            end:
+                              description: RFC3339 timestamp when this binding's trust
+                                material expires.
+                              format: date-time
+                              type: string
+                            start:
+                              description: RFC3339 timestamp when this binding's trust
+                                material becomes valid. Defaults to the time when
+                                the binding is added to the trust root.
+                              format: date-time
+                              type: string
+                          type: object
                       type: object
                       x-kubernetes-validations:
                       - message: ref and secretRef are mutually exclusive
@@ -18573,6 +18617,12 @@ spec:
                           - name
                           type: object
                           x-kubernetes-map-type: atomic
+                        targetName:
+                          description: |-
+                            TargetName is the name of this binding's TUF target.
+                            Optional for compatibility with pre-existing bindings; the defaulting
+                            webhook fills the component default when unset.
+                          type: string
                         url:
                           description: |-
                             Direct URL for an external or cross-namespace service.
@@ -18580,6 +18630,22 @@ spec:
                           maxLength: 2048
                           minLength: 1
                           type: string
+                        validFor:
+                          description: ValidFor is the validity interval of this binding's
+                            trust material.
+                          properties:
+                            end:
+                              description: RFC3339 timestamp when this binding's trust
+                                material expires.
+                              format: date-time
+                              type: string
+                            start:
+                              description: RFC3339 timestamp when this binding's trust
+                                material becomes valid. Defaults to the time when
+                                the binding is added to the trust root.
+                              format: date-time
+                              type: string
+                          type: object
                       type: object
                       x-kubernetes-validations:
                       - message: ref and secretRef are mutually exclusive
@@ -18773,6 +18839,12 @@ spec:
                           - name
                           type: object
                           x-kubernetes-map-type: atomic
+                        targetName:
+                          description: |-
+                            TargetName is the name of this binding's TUF target.
+                            Optional for compatibility with pre-existing bindings; the defaulting
+                            webhook fills the component default when unset.
+                          type: string
                         url:
                           description: |-
                             Direct URL for an external or cross-namespace service.
@@ -18780,6 +18852,22 @@ spec:
                           maxLength: 2048
                           minLength: 1
                           type: string
+                        validFor:
+                          description: ValidFor is the validity interval of this binding's
+                            trust material.
+                          properties:
+                            end:
+                              description: RFC3339 timestamp when this binding's trust
+                                material expires.
+                              format: date-time
+                              type: string
+                            start:
+                              description: RFC3339 timestamp when this binding's trust
+                                material becomes valid. Defaults to the time when
+                                the binding is added to the trust root.
+                              format: date-time
+                              type: string
+                          type: object
                       type: object
                       x-kubernetes-validations:
                       - message: ref and secretRef are mutually exclusive

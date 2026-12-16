@@ -2715,7 +2715,7 @@ func autoConvert_v1alpha1_TufSpec_To_v1_TufSpec(in *TufSpec, out *v1.TufSpec, s 
 	// WARNING: in.Ctlog requires manual conversion: inconvertible types (github.com/securesign/operator/api/v1alpha1.CtlogService vs []github.com/securesign/operator/api/v1.TrustRootBinding)
 	// WARNING: in.Fulcio requires manual conversion: inconvertible types (github.com/securesign/operator/api/v1alpha1.FulcioService vs []github.com/securesign/operator/api/v1.TrustRootBindingWithOIDC)
 	// WARNING: in.Rekor requires manual conversion: inconvertible types (github.com/securesign/operator/api/v1alpha1.RekorService vs []github.com/securesign/operator/api/v1.TrustRootBinding)
-	// WARNING: in.Tsa requires manual conversion: inconvertible types (github.com/securesign/operator/api/v1alpha1.TsaService vs *[]github.com/securesign/operator/api/v1.TrustRootBinding)
+	// WARNING: in.Tsa requires manual conversion: inconvertible types (github.com/securesign/operator/api/v1alpha1.TsaService vs []github.com/securesign/operator/api/v1.TrustRootBinding)
 	return nil
 }
 
@@ -2733,7 +2733,7 @@ func autoConvert_v1_TufSpec_To_v1alpha1_TufSpec(in *v1.TufSpec, out *TufSpec, s 
 	// WARNING: in.Ctlog requires manual conversion: inconvertible types ([]github.com/securesign/operator/api/v1.TrustRootBinding vs github.com/securesign/operator/api/v1alpha1.CtlogService)
 	// WARNING: in.Fulcio requires manual conversion: inconvertible types ([]github.com/securesign/operator/api/v1.TrustRootBindingWithOIDC vs github.com/securesign/operator/api/v1alpha1.FulcioService)
 	// WARNING: in.Rekor requires manual conversion: inconvertible types ([]github.com/securesign/operator/api/v1.TrustRootBinding vs github.com/securesign/operator/api/v1alpha1.RekorService)
-	// WARNING: in.Tsa requires manual conversion: inconvertible types (*[]github.com/securesign/operator/api/v1.TrustRootBinding vs github.com/securesign/operator/api/v1alpha1.TsaService)
+	// WARNING: in.Tsa requires manual conversion: inconvertible types ([]github.com/securesign/operator/api/v1.TrustRootBinding vs github.com/securesign/operator/api/v1alpha1.TsaService)
 	// WARNING: in.TrustedCA requires manual conversion: does not exist in peer-type
 	// WARNING: in.PodExtensions requires manual conversion: does not exist in peer-type
 	return nil
@@ -2749,6 +2749,7 @@ func autoConvert_v1alpha1_TufStatus_To_v1_TufStatus(in *TufStatus, out *v1.TufSt
 
 func autoConvert_v1_TufStatus_To_v1alpha1_TufStatus(in *v1.TufStatus, out *TufStatus, s conversion.Scope) error {
 	out.Conditions = *(*[]metav1.Condition)(unsafe.Pointer(&in.Conditions))
+	// WARNING: in.TrustRoot requires manual conversion: does not exist in peer-type
 	out.Keys = *(*[]TufKey)(unsafe.Pointer(&in.Keys))
 	out.PvcName = in.PvcName
 	// WARNING: in.URL requires manual conversion: does not exist in peer-type

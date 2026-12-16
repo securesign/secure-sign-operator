@@ -97,8 +97,23 @@ func (src *Securesign) ConvertTo(dstRaw conversion.Hub) error { //nolint:gocyclo
 	}
 
 	restored := &rhtasv1.Securesign{}
-	if ok, err := utilconversion.UnmarshalData(src, restored); err != nil || !ok {
+	if ok, err := utilconversion.UnmarshalData(src, restored); err != nil {
 		return err
+	} else if !ok {
+		// set explicit bindings and bypass the autoloading
+		if len(dst.Spec.Tuf.Ctlog) == 1 && dst.Spec.Tuf.Ctlog[0].SecretRef == nil {
+			dst.Spec.Tuf.Ctlog[0].ServiceReference = rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: dst.Name, Namespace: dst.Namespace}, URL: ""}
+		}
+		if len(dst.Spec.Tuf.Rekor) == 1 && dst.Spec.Tuf.Rekor[0].SecretRef == nil {
+			dst.Spec.Tuf.Rekor[0].ServiceReference = rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: dst.Name, Namespace: dst.Namespace}, URL: ""}
+		}
+		if len(dst.Spec.Tuf.Fulcio) == 1 && dst.Spec.Tuf.Fulcio[0].SecretRef == nil {
+			dst.Spec.Tuf.Fulcio[0].ServiceReference = rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: dst.Name, Namespace: dst.Namespace}, URL: ""}
+		}
+		if len(dst.Spec.Tuf.Tsa) == 1 && dst.Spec.Tuf.Tsa[0].SecretRef == nil && dst.Spec.TimestampAuthority != nil {
+			dst.Spec.Tuf.Tsa[0].ServiceReference = rhtasv1.ServiceReference{Ref: &rhtasv1.ServiceReferenceRef{Name: dst.Name, Namespace: dst.Namespace}, URL: ""}
+		}
+		return nil
 	}
 	dst.Spec.Fulcio.ImagePullSecrets = restored.Spec.Fulcio.ImagePullSecrets
 	dst.Spec.Fulcio.Ingress.Annotations = restored.Spec.Fulcio.Ingress.Annotations
@@ -155,22 +170,8 @@ func (src *Securesign) ConvertTo(dstRaw conversion.Hub) error { //nolint:gocyclo
 	dst.Spec.Tuf.Ingress.Annotations = restored.Spec.Tuf.Ingress.Annotations
 	dst.Spec.Tuf.TrustedCA = restored.Spec.Tuf.TrustedCA
 	dst.Spec.Tuf.PodExtensions = restored.Spec.Tuf.PodExtensions
-	restoreBindingRef(dst.Spec.Tuf.Rekor, restored.Spec.Tuf.Rekor)
-	if len(dst.Spec.Tuf.Fulcio) > 0 && len(restored.Spec.Tuf.Fulcio) > 0 {
-		if dst.Spec.Tuf.Fulcio[0].URL == "" {
-			dst.Spec.Tuf.Fulcio[0].Ref = restored.Spec.Tuf.Fulcio[0].Ref
-		}
-		dst.Spec.Tuf.Fulcio[0].OIDCIssuers = restored.Spec.Tuf.Fulcio[0].OIDCIssuers
-	}
-	// v1alpha1 inject prefix into URL - we need to restore empty URL to allow ref resolution
-	if len(dst.Spec.Tuf.Ctlog) > 0 && len(restored.Spec.Tuf.Ctlog) > 0 &&
-		restored.Spec.Tuf.Ctlog[0].URL == "" && dst.Spec.Tuf.Ctlog[0].URL == "///trusted-artifact-signer" { //nolint:goconst
-		dst.Spec.Tuf.Ctlog[0].URL = ""
-	}
-	restoreBindingRef(dst.Spec.Tuf.Ctlog, restored.Spec.Tuf.Ctlog)
-	if dst.Spec.Tuf.Tsa != nil && restored.Spec.Tuf.Tsa != nil {
-		restoreBindingRef(*dst.Spec.Tuf.Tsa, *restored.Spec.Tuf.Tsa)
-	}
+	restoreTufBindings(&src.Spec.Tuf, &dst.Spec.Tuf, &restored.Spec.Tuf)
+
 	if dst.Spec.TimestampAuthority != nil && restored.Spec.TimestampAuthority != nil {
 		dst.Spec.TimestampAuthority.ImagePullSecrets = restored.Spec.TimestampAuthority.ImagePullSecrets
 		dst.Spec.TimestampAuthority.Ingress.Annotations = restored.Spec.TimestampAuthority.Ingress.Annotations
