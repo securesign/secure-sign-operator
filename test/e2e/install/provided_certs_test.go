@@ -80,7 +80,7 @@ var _ = Describe("Securesign install with provided certs", Ordered, func() {
 						},
 					},
 				}
-				v.Spec.Tuf.Tsa = &[]rhtasv1.TrustRootBinding{
+				v.Spec.Tuf.Tsa = []rhtasv1.TrustRootBinding{
 					{
 						SecretRef: &rhtasv1.SecretKeySelector{
 							LocalObjectReference: rhtasv1.LocalObjectReference{

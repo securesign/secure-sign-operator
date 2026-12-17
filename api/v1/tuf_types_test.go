@@ -2,6 +2,7 @@ package v1
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -10,6 +11,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -36,6 +38,29 @@ var _ = Describe("TUF", func() {
 
 			fetched.Spec.Port = 8080
 			Expect(k8sClient.Update(context.Background(), fetched)).To(Succeed())
+		})
+
+		It("defaults a stored target name when server-side apply removes it", func() {
+			manifest := generateMinimalTuf("tuf-reapply")
+			manifest.SetGroupVersionKind(GroupVersion.WithKind("Tuf"))
+			manifest.Spec.Rekor = []TrustRootBinding{{ServiceReference: ServiceReference{
+				Ref: &ServiceReferenceRef{Name: "prod", Namespace: manifest.Namespace},
+			}}}
+			stored := generateMinimalTuf(manifest.Name)
+			owner := client.FieldOwner("tuf-reapply")
+			apply := func(name string) {
+				GinkgoHelper()
+				manifest.Spec.Rekor[0].TargetName = name
+				raw, err := json.Marshal(manifest)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Patch(ctx, stored, client.RawPatch(types.ApplyPatchType, raw), owner)).To(Succeed())
+			}
+			apply(TufKeyRekor)
+			Expect(stored.Spec.Rekor[0].TargetName).To(Equal(TufKeyRekor))
+			Expect(k8sClient.Patch(ctx, stored, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"port":8080}}`)))).To(Succeed())
+			Expect(stored.Spec.Rekor[0].TargetName).To(Equal(TufKeyRekor))
+			apply("")
+			Expect(stored.Spec.Rekor[0].TargetName).To(Equal("rekor-prod.pub"))
 		})
 
 		It("can be deleted", func() {
@@ -109,14 +134,6 @@ var _ = Describe("TUF", func() {
 					To(MatchError(ContainSubstring("should be less than or equal to 65535")))
 			})
 
-			It("more than one ctlog binding is rejected", func() {
-				invalidObject := generateMinimalTuf("too-many-ctlog")
-				invalidObject.Spec.Ctlog = []TrustRootBinding{{}, {}}
-				Expect(apierrors.IsInvalid(k8sClient.Create(context.Background(), invalidObject))).To(BeTrue())
-				Expect(k8sClient.Create(context.Background(), invalidObject)).
-					To(MatchError(ContainSubstring("Too many")))
-			})
-
 			When("service URL validation", func() {
 				It("rejects ctlog without scheme", func() {
 					obj := generateMinimalTuf("ctlog-no-scheme")
@@ -170,7 +187,7 @@ var _ = Describe("TUF", func() {
 
 				It("rejects tsa without scheme", func() {
 					obj := generateMinimalTuf("tsa-no-scheme")
-					obj.Spec.Tsa = &[]TrustRootBinding{{ServiceReference: ServiceReference{URL: "tsa:3000"}}}
+					obj.Spec.Tsa = []TrustRootBinding{{ServiceReference: ServiceReference{URL: "tsa:3000"}}}
 					Expect(apierrors.IsInvalid(k8sClient.Create(context.Background(), obj))).To(BeTrue())
 					Expect(k8sClient.Create(context.Background(), obj)).
 						To(MatchError(ContainSubstring("url must follow the pattern scheme://host[:port]")))
@@ -178,7 +195,7 @@ var _ = Describe("TUF", func() {
 
 				It("accepts tsa with scheme", func() {
 					obj := generateMinimalTuf("tsa-valid")
-					obj.Spec.Tsa = &[]TrustRootBinding{{ServiceReference: ServiceReference{URL: "http://tsa:3000"}}}
+					obj.Spec.Tsa = []TrustRootBinding{{ServiceReference: ServiceReference{URL: "http://tsa:3000"}}}
 					Expect(k8sClient.Create(context.Background(), obj)).To(Succeed())
 				})
 

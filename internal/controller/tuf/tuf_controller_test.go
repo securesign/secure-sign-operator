@@ -107,10 +107,11 @@ var _ = Describe("TUF controller", func() {
 							Enabled: ptr.To(true),
 						},
 						Port: 8181,
-						// Fulcio via secretRef, Rekor via an explicit ref, and CTlog via autodiscovery
+						// Fulcio uses an explicit URL, issuer, and Secret. Rekor and CTlog use named refs.
 						Fulcio: []rhtasv1.TrustRootBindingWithOIDC{
 							{
 								TrustRootBinding: rhtasv1.TrustRootBinding{
+									ServiceReference: rhtasv1.ServiceReference{URL: "https://fulcio.example.com"},
 									SecretRef: &rhtasv1.SecretKeySelector{
 										LocalObjectReference: rhtasv1.LocalObjectReference{
 											Name: "fulcio-pub-key",
@@ -118,12 +119,20 @@ var _ = Describe("TUF controller", func() {
 										Key: "cert",
 									},
 								},
+								OIDCIssuers: []string{"https://oidc.example.com"},
 							},
 						},
 						Rekor: []rhtasv1.TrustRootBinding{
 							{
 								ServiceReference: rhtasv1.ServiceReference{
 									Ref: &rhtasv1.ServiceReferenceRef{Name: "rekor-test", Namespace: TufNamespace},
+								},
+							},
+						},
+						Ctlog: []rhtasv1.TrustRootBinding{
+							{
+								ServiceReference: rhtasv1.ServiceReference{
+									Ref: &rhtasv1.ServiceReferenceRef{Name: "ctlog-test", Namespace: TufNamespace},
 								},
 							},
 						},
@@ -160,7 +169,7 @@ var _ = Describe("TUF controller", func() {
 				return cond.Reason
 			}).WithContext(ctx).Should(Equal(state.Pending.String()))
 
-			By("Creating component CRs for autodiscovery and ref resolution, not yet ready")
+			By("Creating the referenced CTlog and Rekor resources")
 			componentObjects := []apis.AddressableConditionAware{
 				&rhtasv1.CTlog{
 					ObjectMeta: metav1.ObjectMeta{
@@ -173,31 +182,6 @@ var _ = Describe("TUF controller", func() {
 								Prefix: "log",
 								Active: ptr.To(true),
 								Signer: &rhtasv1.CTlogSigner{Type: "file"},
-							},
-						},
-					},
-				},
-				&rhtasv1.Fulcio{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "fulcio-test",
-						Namespace: typeNamespaceName.Namespace,
-					},
-					Spec: rhtasv1.FulcioSpec{
-						Config: rhtasv1.FulcioConfig{
-							OIDCIssuers: []rhtasv1.OIDCIssuer{
-								{
-									ClientID: "test",
-									Issuer:   "test",
-									Type:     "email",
-								},
-							},
-						},
-						Signer: rhtasv1.FulcioSigner{
-							Type: "file",
-							CertificateChain: rhtasv1.FulcioCertificateChain{
-								CommonName:        "test",
-								OrganizationName:  "test",
-								OrganizationEmail: "test@test.com",
 							},
 						},
 					},
@@ -221,7 +205,7 @@ var _ = Describe("TUF controller", func() {
 				return cond.Reason
 			}).WithContext(ctx).Should(Equal(state.Pending.String()))
 
-			By("Marking Ctlog and the referenced Fulcio/Rekor instances Ready")
+			By("Marking the referenced CTlog and Rekor resources Ready")
 			for i, component := range componentObjects {
 				Expect(setStatusURL(component, "https://example.com/"+strconv.Itoa(i))).To(BeTrue())
 				switch c := component.(type) {
@@ -321,18 +305,16 @@ var _ = Describe("TUF controller", func() {
 			Expect(ingress.Spec.Rules[0].IngressRuleValue.HTTP.Paths[0].Backend.Service.Name).Should(Equal(service.Name))
 			Expect(ingress.Spec.Rules[0].IngressRuleValue.HTTP.Paths[0].Backend.Service.Port.Name).Should(Equal(tufConstants.PortName))
 
-			By("Checking the latest Status Condition added to the Tuf instance")
+			By("Checking the readiness conditions for all configured bindings")
 			Eventually(func(g Gomega, ctx context.Context) error {
 				found := &rhtasv1.Tuf{}
 				g.Expect(suite.Client().Get(ctx, typeNamespaceName, found)).Should(Succeed())
-				rekorCondition := meta.FindStatusCondition(found.Status.Conditions, "rekor.pub")
-				g.Expect(rekorCondition).Should(Not(BeNil()))
-				g.Expect(rekorCondition.Status).Should(Equal(metav1.ConditionTrue))
-				g.Expect(rekorCondition.Reason).Should(Equal(state.Ready.String()))
-				ctlogCondition := meta.FindStatusCondition(found.Status.Conditions, "ctfe.pub")
-				g.Expect(ctlogCondition).Should(Not(BeNil()))
-				g.Expect(ctlogCondition.Status).Should(Equal(metav1.ConditionTrue))
-				g.Expect(ctlogCondition.Reason).Should(Equal(state.Ready.String()))
+				for _, name := range []string{rhtasv1.TufKeyRekor, rhtasv1.TufKeyCTFE, rhtasv1.TufKeyFulcio} {
+					condition := meta.FindStatusCondition(found.Status.Conditions, name)
+					g.Expect(condition).ShouldNot(BeNil(), name)
+					g.Expect(condition.Status).Should(Equal(metav1.ConditionTrue), name)
+					g.Expect(condition.Reason).Should(Equal(state.Ready.String()), name)
+				}
 				return nil
 			}).WithContext(ctx).Should(Succeed())
 

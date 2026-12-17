@@ -21,6 +21,11 @@ func SetupSecuresignWebhookWithManager(mgr ctrl.Manager) error {
 
 func (d *SecuresignDefaulter) Default(ctx context.Context, obj *Securesign) error {
 	logf.FromContext(ctx).WithName("Securesign").Info("setting defaults", "name", obj.Name)
+	previous, err := previousAdmissionObject[Securesign](ctx)
+	if err != nil {
+		return err
+	}
+	obj.SetLegacyTufBindings(previous)
 	obj.SetDefaults()
 	return nil
 }

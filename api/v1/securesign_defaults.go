@@ -34,20 +34,83 @@ func (s *Securesign) SetDefaults() {
 		}
 	}
 
-	siblingRef := &ServiceReferenceRef{Name: s.Name, Namespace: s.Namespace}
-	if len(s.Spec.Tuf.Rekor) == 0 {
-		s.Spec.Tuf.Rekor = []TrustRootBinding{{ServiceReference: ServiceReference{Ref: siblingRef}}}
+	s.setDefaultTufBindings()
+	s.Spec.Tuf.setBindingDefaults()
+}
+
+func (s *Securesign) setDefaultTufBindings() {
+	tuf := &s.Spec.Tuf
+	sibling := TrustRootBinding{ServiceReference: ServiceReference{Ref: &ServiceReferenceRef{Name: s.Name, Namespace: s.Namespace}}}
+	if len(tuf.Rekor) == 0 {
+		tuf.Rekor = []TrustRootBinding{sibling}
 	}
-	if len(s.Spec.Tuf.Fulcio) == 0 {
-		s.Spec.Tuf.Fulcio = []TrustRootBindingWithOIDC{{TrustRootBinding: TrustRootBinding{ServiceReference: ServiceReference{Ref: siblingRef}}}}
+	if len(tuf.Ctlog) == 0 {
+		tuf.Ctlog = []TrustRootBinding{sibling}
 	}
-	if len(s.Spec.Tuf.Ctlog) == 0 {
-		s.Spec.Tuf.Ctlog = []TrustRootBinding{{ServiceReference: ServiceReference{Ref: siblingRef}}}
+	if len(tuf.Fulcio) == 0 {
+		tuf.Fulcio = []TrustRootBindingWithOIDC{{TrustRootBinding: sibling}}
 	}
-	// Tsa is a tri-state pointer, with nil meaning TSA is excluded from the trust root
-	// entirely. Only populate a sibling ref when TimestampAuthority is actually
-	// configured, and only if the user hasn't already set an explicit override.
-	if s.Spec.TimestampAuthority != nil && (s.Spec.Tuf.Tsa == nil || len(*s.Spec.Tuf.Tsa) == 0) {
-		s.Spec.Tuf.Tsa = &[]TrustRootBinding{{ServiceReference: ServiceReference{Ref: siblingRef}}}
+	if s.Spec.TimestampAuthority != nil && len(tuf.Tsa) == 0 {
+		tuf.Tsa = []TrustRootBinding{sibling}
+	}
+	s.ReplaceLegacyTufAutodiscovery()
+}
+
+// ReplaceLegacyTufAutodiscovery fills in sibling references on bindings that use
+// the legacy autodiscovery syntax, including in new Securesign manifests.
+// Alpha conversion calls this directly to respect its explicit key selection.
+//
+// A single empty binding or the CTlog prefix-only URL enabled autodiscovery.
+//
+//	spec:
+//	  tuf:
+//	    rekor: [{}]
+//	    ctlog:
+//	      - url: "///trusted-artifact-signer"
+//
+// Both bindings now point at the sibling service using the Securesign name and
+// namespace. On upgrade, SetLegacyTufBindings keeps the published target names
+// rekor.pub and ctfe.pub for matching legacy bindings.
+func (s *Securesign) ReplaceLegacyTufAutodiscovery() {
+	tuf := &s.Spec.Tuf
+	sibling := &ServiceReferenceRef{Name: s.Name, Namespace: s.Namespace}
+	bind := func(b *TrustRootBinding, defaultURL string) {
+		if b.Ref == nil && b.SecretRef == nil && (b.URL == "" || b.URL == defaultURL) {
+			b.ServiceReference = ServiceReference{Ref: sibling}
+		}
+	}
+	if len(tuf.Rekor) == 1 {
+		bind(&tuf.Rekor[0], "")
+	}
+	if len(tuf.Ctlog) == 1 {
+		bind(&tuf.Ctlog[0], "///trusted-artifact-signer")
+	}
+	if len(tuf.Fulcio) == 1 {
+		bind(&tuf.Fulcio[0].TrustRootBinding, "")
+	}
+	if s.Spec.TimestampAuthority != nil && len(tuf.Tsa) == 1 {
+		bind(&tuf.Tsa[0], "")
+	}
+}
+
+// SetLegacyTufBindings assigns the published filenames on the first upgrade of
+// unnamed sibling bindings from 1.5.x, including those in a sparse manifest.
+// A Securesign can also have an explicit binding with no targetName.
+//
+//	spec:
+//	  tuf:
+//	    rekor:
+//	      - ref:
+//	          name: prod
+//	          namespace: tas
+//
+// If this matches an unnamed 1.5.x Rekor binding, it gets rekor.pub.
+// For a new binding or a cleared targetName, SetDefaults derives rekor-prod.pub.
+func (s *Securesign) SetLegacyTufBindings(previous *Securesign) {
+	if previous != nil {
+		old := previous.DeepCopy()
+		old.setDefaultTufBindings()
+		s.setDefaultTufBindings()
+		s.Spec.Tuf.setLegacyTargetNames(&old.Spec.Tuf)
 	}
 }

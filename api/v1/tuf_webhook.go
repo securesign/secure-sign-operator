@@ -21,6 +21,13 @@ func SetupTufWebhookWithManager(mgr ctrl.Manager) error {
 
 func (d *TufDefaulter) Default(ctx context.Context, obj *Tuf) error {
 	logf.FromContext(ctx).WithName("Tuf").Info("setting defaults", "name", obj.Name)
+	previous, err := previousAdmissionObject[Tuf](ctx)
+	if err != nil {
+		return err
+	}
+	if previous != nil {
+		obj.Spec.setLegacyTargetNames(&previous.Spec)
+	}
 	obj.Spec.SetDefaults()
 	return nil
 }
