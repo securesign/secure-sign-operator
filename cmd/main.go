@@ -21,11 +21,13 @@ import (
 	"crypto/tls"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"time"
 
 	"github.com/go-logr/logr"
 	ostls "github.com/openshift/controller-runtime-common/pkg/tls"
+	"github.com/securesign/operator/internal/admissionpolicy"
 	appconfig "github.com/securesign/operator/internal/config"
 	"github.com/securesign/operator/internal/constants"
 	"github.com/securesign/operator/internal/controller"
@@ -38,6 +40,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -90,6 +93,7 @@ var (
 
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(apiextensionsv1.AddToScheme(scheme))
 	utilruntime.Must(rhtasv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(rhtasv1.AddToScheme(scheme))
 	utilruntime.Must(routev1.AddToScheme(scheme))
@@ -263,6 +267,7 @@ func main() {
 			&batchv1.Job{}:          operatorCacheSelector,
 		},
 	}
+	maps.Copy(cacheOpts.ByObject, admissionpolicy.CacheByObject())
 
 	const clusterResourceName = "cluster"
 	if kubernetes.IsOpenShift() {
@@ -332,6 +337,7 @@ func main() {
 					&corev1.Secret{},
 					&corev1.ConfigMap{},
 					&consolev1.ConsoleCLIDownload{},
+					&apiextensionsv1.CustomResourceDefinition{},
 				},
 			},
 		},
@@ -374,6 +380,11 @@ func main() {
 	setupController("tsa", tsa.NewReconciler, mgr)
 	setupController("console", console.NewReconciler, mgr)
 	//+kubebuilder:scaffold:builder
+
+	if err := admissionpolicy.SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to set up admission policy controller")
+		os.Exit(1)
+	}
 
 	if err := mgr.Add(&clidownload.MigrationComponent{
 		Client: mgr.GetClient(),

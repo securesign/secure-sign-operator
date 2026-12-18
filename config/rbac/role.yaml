@@ -47,6 +47,43 @@ rules:
   verbs:
   - update
 - apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - validatingadmissionpolicies
+  - validatingadmissionpolicybindings
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+- apiGroups:
+  - admissionregistration.k8s.io
+  resourceNames:
+  - rhtas-consoles-validation
+  - rhtas-ctlogs-validation
+  - rhtas-fulcios-validation
+  - rhtas-rekors-validation
+  - rhtas-securesigns-validation
+  - rhtas-tufs-validation
+  resources:
+  - validatingadmissionpolicies
+  - validatingadmissionpolicybindings
+  verbs:
+  - patch
+- apiGroups:
+  - apiextensions.k8s.io
+  resourceNames:
+  - consoles.rhtas.redhat.com
+  - ctlogs.rhtas.redhat.com
+  - fulcios.rhtas.redhat.com
+  - rekors.rhtas.redhat.com
+  - securesigns.rhtas.redhat.com
+  - tufs.rhtas.redhat.com
+  resources:
+  - customresourcedefinitions
+  verbs:
+  - get
+- apiGroups:
   - apiregistration.k8s.io
   resources:
   - apiservices
