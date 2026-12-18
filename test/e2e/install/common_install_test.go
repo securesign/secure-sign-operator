@@ -83,6 +83,10 @@ var _ = Describe("Securesign install with certificate generation", Ordered, func
 			tas.VerifyWebhook(ctx, cli)
 		})
 
+		It("cross-namespace reference policy is applied", func(ctx SpecContext) {
+			tas.VerifyAdmissionPolicy(ctx, cli)
+		})
+
 		It("All other components are running", func(ctx SpecContext) {
 			tas.VerifyAllComponents(ctx, cli, s, !fipsEnabled, true)
 		})

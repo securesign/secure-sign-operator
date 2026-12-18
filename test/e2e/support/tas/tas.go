@@ -10,6 +10,7 @@ import (
 	"github.com/securesign/operator/test/e2e/support/tas/tsa"
 
 	rhtasv1 "github.com/securesign/operator/api/v1"
+	"github.com/securesign/operator/internal/admissionpolicy"
 	"github.com/securesign/operator/test/e2e/support/tas/ctlog"
 	"github.com/securesign/operator/test/e2e/support/tas/fulcio"
 	"github.com/securesign/operator/test/e2e/support/tas/rekor"
@@ -70,61 +71,60 @@ func VerifyAllComponents(ctx context.Context, cli runtimeCli.Client, s *rhtasv1.
 }
 
 func withPathAndCABundle(path string) OmegaMatcher {
-	hasPath := WithTransform(func(c admissionregistrationv1.WebhookClientConfig) string {
-		return *c.Service.Path
+	hasPath := WithTransform(func(w admissionregistrationv1.MutatingWebhook) string {
+		return *w.ClientConfig.Service.Path
 	}, Equal(path))
-	hasCABundle := WithTransform(func(c admissionregistrationv1.WebhookClientConfig) []byte {
-		return c.CABundle
+	hasCABundle := WithTransform(func(w admissionregistrationv1.MutatingWebhook) []byte {
+		return w.ClientConfig.CABundle
 	}, Not(BeEmpty()))
 	return And(hasPath, hasCABundle)
 }
 
-func rhtasWebhook(c admissionregistrationv1.WebhookClientConfig) *admissionregistrationv1.WebhookClientConfig {
-	if c.Service == nil || c.Service.Path == nil {
-		return nil
-	}
-	if strings.HasPrefix(*c.Service.Path, "/mutate-rhtas-redhat-com-") || strings.HasPrefix(*c.Service.Path, "/validate-rhtas-redhat-com-") {
-		return &c
-	}
-	return nil
-}
-
 func VerifyWebhook(ctx context.Context, cli runtimeCli.Client) {
-	kinds := []string{"ctlog", "fulcio", "rekor", "securesign", "timestampauthority", "trillian", "tuf"}
-	expected := make([]any, 0, 2*len(kinds))
-	for _, k := range kinds {
-		expected = append(expected,
-			withPathAndCABundle("/mutate-rhtas-redhat-com-v1-"+k),
-			withPathAndCABundle("/validate-rhtas-redhat-com-v1-"+k))
-	}
-
 	Eventually(func(g Gomega) {
-		// Kustomize creates a single configuration per type with all webhooks;
-		// OLM creates a separate configuration per webhook definition.
-		var all []admissionregistrationv1.WebhookClientConfig
-
 		mwcList := &admissionregistrationv1.MutatingWebhookConfigurationList{}
 		g.Expect(cli.List(ctx, mwcList)).To(Succeed())
-		for _, mwc := range mwcList.Items {
-			for _, w := range mwc.Webhooks {
-				if c := rhtasWebhook(w.ClientConfig); c != nil {
-					all = append(all, *c)
-				}
-			}
-		}
 
-		vwcList := &admissionregistrationv1.ValidatingWebhookConfigurationList{}
-		g.Expect(cli.List(ctx, vwcList)).To(Succeed())
-		for _, vwc := range vwcList.Items {
-			for _, w := range vwc.Webhooks {
-				if c := rhtasWebhook(w.ClientConfig); c != nil {
-					all = append(all, *c)
+		// Collect all webhook paths and CABundles across all MWCs.
+		// Kustomize creates a single MWC with all 7 webhooks;
+		// OLM creates a separate MWC per webhook definition.
+		g.Expect(mwcList.Items).To(WithTransform(
+			func(items []admissionregistrationv1.MutatingWebhookConfiguration) []admissionregistrationv1.MutatingWebhook {
+				var all []admissionregistrationv1.MutatingWebhook
+				for _, mwc := range items {
+					for _, w := range mwc.Webhooks {
+						if w.ClientConfig.Service != nil && w.ClientConfig.Service.Path != nil &&
+							strings.HasPrefix(*w.ClientConfig.Service.Path, "/mutate-rhtas-redhat-com-") {
+							all = append(all, w)
+						}
+					}
 				}
-			}
-		}
-
-		g.Expect(all).To(ContainElements(expected...))
+				return all
+			},
+			ContainElements(
+				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-ctlog"),
+				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-fulcio"),
+				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-rekor"),
+				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-securesign"),
+				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-timestampauthority"),
+				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-trillian"),
+				withPathAndCABundle("/mutate-rhtas-redhat-com-v1-tuf"),
+			),
+		))
 	}).Should(Succeed())
+}
+
+func VerifyAdmissionPolicy(ctx context.Context, cli runtimeCli.Client) {
+	for _, name := range admissionpolicy.Names() {
+		Eventually(func(g Gomega) {
+			key := runtimeCli.ObjectKey{Name: name}
+			policy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+			g.Expect(cli.Get(ctx, key, policy)).To(Succeed())
+			g.Expect(policy.Status.TypeChecking).ToNot(BeNil(), "policy has not been type-checked")
+			g.Expect(policy.Status.TypeChecking.ExpressionWarnings).To(BeEmpty())
+			g.Expect(cli.Get(ctx, key, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{})).To(Succeed())
+		}).Should(Succeed(), "policy %s", name)
+	}
 }
 
 func VerifyByCosign(ctx context.Context, targetImageName string, tufUrl, fulcioUrl, rekorUrl, tsaUrl string) {
