@@ -4,6 +4,6 @@ resources:
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 images:
-- newTag: 1.5.0
+- digest: sha256:57103acc6879a0cf89f9f9ecc66c4383effac36ea9551e3b481e913a0803a624
   name: controller
   newName: registry.redhat.io/rhtas/rhtas-rhel9-operator
