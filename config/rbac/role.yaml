@@ -9,6 +9,7 @@ rules:
   resources:
   - configmaps
   - secrets
+  - serviceaccounts
   verbs:
   - create
   - delete
@@ -41,7 +42,6 @@ rules:
   - ""
   resources:
   - persistentvolumeclaims
-  - serviceaccounts
   - services
   verbs:
   - create
@@ -185,6 +185,11 @@ rules:
   resources:
   - clusterrolebindings
   - clusterroles
+  verbs:
+  - deletecollection
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
   - rolebindings
   - roles
   verbs:
