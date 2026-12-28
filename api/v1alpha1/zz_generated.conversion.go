@@ -2727,6 +2727,8 @@ func autoConvert_v1_TufSpec_To_v1alpha1_TufSpec(in *v1.TufSpec, out *TufSpec, s 
 	// WARNING: in.Ingress requires manual conversion: does not exist in peer-type
 	out.Port = in.Port
 	out.RootKeySecretRef = (*LocalObjectReference)(unsafe.Pointer(in.RootKeySecretRef))
+	// WARNING: in.Auth requires manual conversion: does not exist in peer-type
+	// WARNING: in.Metadata requires manual conversion: does not exist in peer-type
 	if err := Convert_v1_Pvc_To_v1alpha1_TufPvc(&in.Pvc, &out.Pvc, s); err != nil {
 		return err
 	}

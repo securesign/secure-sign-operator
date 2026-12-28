@@ -97,8 +97,11 @@ func (src *Securesign) ConvertTo(dstRaw conversion.Hub) error { //nolint:gocyclo
 	}
 
 	restored := &rhtasv1.Securesign{}
-	if ok, err := utilconversion.UnmarshalData(src, restored); err != nil || !ok {
+	if ok, err := utilconversion.UnmarshalData(src, restored); err != nil {
 		return err
+	} else if !ok {
+		seedLegacyTufSigners(&dst.Spec.Tuf)
+		return nil
 	}
 	dst.Spec.Fulcio.ImagePullSecrets = restored.Spec.Fulcio.ImagePullSecrets
 	dst.Spec.Fulcio.Ingress.Annotations = restored.Spec.Fulcio.Ingress.Annotations
@@ -155,6 +158,8 @@ func (src *Securesign) ConvertTo(dstRaw conversion.Hub) error { //nolint:gocyclo
 	dst.Spec.Tuf.Ingress.Annotations = restored.Spec.Tuf.Ingress.Annotations
 	dst.Spec.Tuf.TrustedCA = restored.Spec.Tuf.TrustedCA
 	dst.Spec.Tuf.PodExtensions = restored.Spec.Tuf.PodExtensions
+	dst.Spec.Tuf.Auth = restored.Spec.Tuf.Auth
+	dst.Spec.Tuf.Metadata = restored.Spec.Tuf.Metadata
 	restoreBindingRef(dst.Spec.Tuf.Rekor, restored.Spec.Tuf.Rekor)
 	if len(dst.Spec.Tuf.Fulcio) > 0 && len(restored.Spec.Tuf.Fulcio) > 0 {
 		if dst.Spec.Tuf.Fulcio[0].URL == "" {

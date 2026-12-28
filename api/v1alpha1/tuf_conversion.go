@@ -29,12 +29,17 @@ func (src *Tuf) ConvertTo(dstRaw conversion.Hub) error {
 		return err
 	}
 	restored := &rhtasv1.Tuf{}
-	if ok, err := utilconversion.UnmarshalData(src, restored); err != nil || !ok {
+	if ok, err := utilconversion.UnmarshalData(src, restored); err != nil {
 		return err
+	} else if !ok {
+		seedLegacyTufSigners(&dst.Spec)
+		return nil
 	}
 	dst.Spec.ImagePullSecrets = restored.Spec.ImagePullSecrets
 	dst.Spec.TrustedCA = restored.Spec.TrustedCA
 	dst.Spec.Ingress.Annotations = restored.Spec.Ingress.Annotations
+	dst.Spec.Auth = restored.Spec.Auth
+	dst.Spec.Metadata = restored.Spec.Metadata
 
 	restoreBindingRef(dst.Spec.Rekor, restored.Spec.Rekor)
 	// v1alpha1 inject prefix into URL - we need to restore empty URL to allow ref resolution
@@ -58,6 +63,26 @@ func (src *Tuf) ConvertTo(dstRaw conversion.Hub) error {
 
 	dst.Spec.PodExtensions = restored.Spec.PodExtensions
 	return nil
+}
+
+// seedLegacyTufSigners carries the key Secret into the v1 signer fields while
+// leaving scheduled refresh disabled.
+func seedLegacyTufSigners(spec *rhtasv1.TufSpec) {
+	if spec.RootKeySecretRef == nil || spec.RootKeySecretRef.Name == "" {
+		return
+	}
+	signer := func(key string) *rhtasv1.TufRoleConfig {
+		return &rhtasv1.TufRoleConfig{Signer: &rhtasv1.TufSigner{KeyRef: &rhtasv1.SecretKeySelector{
+			LocalObjectReference: *spec.RootKeySecretRef,
+			Key:                  key,
+		}}}
+	}
+	spec.Metadata = &rhtasv1.TufMetadataConfig{
+		Root:      signer("root.pem"),
+		Targets:   signer("targets.pem"),
+		Snapshot:  signer("snapshot.pem"),
+		Timestamp: signer("timestamp.pem"),
+	}
 }
 
 // restoreBindingRef restores bindings[0].Ref from restored[0].Ref when bindings[0]

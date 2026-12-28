@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	rhtasv1 "github.com/securesign/operator/api/v1"
@@ -39,6 +40,100 @@ func stripConversionData(obj metav1.Object) {
 		a = nil
 	}
 	obj.SetAnnotations(a)
+}
+
+func TestTufMetadataConversion(t *testing.T) {
+	auth := &rhtasv1.Auth{Env: []core.EnvVar{{Name: "VAULT_ADDR", Value: "https://vault.example.test"}}}
+	keySecret := &rhtasv1.LocalObjectReference{Name: "existing-keys"}
+	metadata := &rhtasv1.TufMetadataConfig{
+		RoleAutoRefresh: true,
+		Timestamp: &rhtasv1.TufRoleConfig{
+			ExpirationPolicy: &metav1.Duration{Duration: 24 * time.Hour},
+			RefreshInterval:  &metav1.Duration{Duration: 12 * time.Hour},
+			Signer:           &rhtasv1.TufSigner{Kms: &rhtasv1.KMS{KeyResource: "hashivault://timestamp-key"}},
+		},
+	}
+	t.Run("Tuf", func(t *testing.T) {
+		hub := &rhtasv1.Tuf{Spec: rhtasv1.TufSpec{Auth: auth, Metadata: metadata, RootKeySecretRef: keySecret}}
+		spoke, restored := &Tuf{}, &rhtasv1.Tuf{}
+		if err := spoke.ConvertFrom(hub); err != nil {
+			t.Fatal(err)
+		}
+		if err := spoke.ConvertTo(restored); err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(metadata, restored.Spec.Metadata); diff != "" {
+			t.Errorf("metadata changed during conversion (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(auth, restored.Spec.Auth); diff != "" {
+			t.Errorf("auth changed during conversion (-want +got):\n%s", diff)
+		}
+	})
+	t.Run("Securesign", func(t *testing.T) {
+		hub := &rhtasv1.Securesign{}
+		hub.Spec.Tuf.Auth = auth
+		hub.Spec.Tuf.Metadata = metadata
+		hub.Spec.Tuf.RootKeySecretRef = keySecret
+		spoke, restored := &Securesign{}, &rhtasv1.Securesign{}
+		if err := spoke.ConvertFrom(hub); err != nil {
+			t.Fatal(err)
+		}
+		if err := spoke.ConvertTo(restored); err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(metadata, restored.Spec.Tuf.Metadata); diff != "" {
+			t.Errorf("metadata changed during conversion (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(auth, restored.Spec.Tuf.Auth); diff != "" {
+			t.Errorf("auth changed during conversion (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func TestLegacyTufSignerConversion(t *testing.T) {
+	const secretName = "existing-keys"
+	role := func(key string) *rhtasv1.TufRoleConfig {
+		return &rhtasv1.TufRoleConfig{Signer: &rhtasv1.TufSigner{KeyRef: &rhtasv1.SecretKeySelector{
+			LocalObjectReference: rhtasv1.LocalObjectReference{Name: secretName},
+			Key:                  key,
+		}}}
+	}
+	for _, tc := range []struct {
+		name string
+		ref  *LocalObjectReference
+		want *rhtasv1.TufMetadataConfig
+	}{
+		{name: "missing Secret ref"},
+		{name: "empty Secret name", ref: &LocalObjectReference{}},
+		{
+			name: "named Secret",
+			ref:  &LocalObjectReference{Name: secretName},
+			want: &rhtasv1.TufMetadataConfig{
+				Root: role("root.pem"), Targets: role("targets.pem"),
+				Snapshot: role("snapshot.pem"), Timestamp: role("timestamp.pem"),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spoke := &Tuf{Spec: TufSpec{RootKeySecretRef: tc.ref}}
+			hub := &rhtasv1.Tuf{}
+			if err := spoke.ConvertTo(hub); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.want, hub.Spec.Metadata); diff != "" {
+				t.Errorf("unexpected Tuf metadata (-want +got):\n%s", diff)
+			}
+			owner := &Securesign{}
+			owner.Spec.Tuf.RootKeySecretRef = tc.ref
+			converted := &rhtasv1.Securesign{}
+			if err := owner.ConvertTo(converted); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.want, converted.Spec.Tuf.Metadata); diff != "" {
+				t.Errorf("unexpected Securesign Tuf metadata (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 // conversionTestCase defines a single conversion test case.
