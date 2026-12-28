@@ -137,10 +137,10 @@ func TestRefreshCronJobWorkload(t *testing.T) {
 	a, tuf := refreshFixture(t, interceptor.Funcs{})
 	tuf.Spec.Metadata.Snapshot.Signer = &rhtasv1.TufSigner{
 		Kms: &rhtasv1.KMS{KeyResource: "hashivault://snapshot-key"},
-		Auth: &rhtasv1.Auth{Env: []corev1.EnvVar{{
-			Name: "VAULT_ADDR", Value: "https://vault.example.test",
-		}}},
 	}
+	tuf.Spec.Auth = &rhtasv1.Auth{Env: []corev1.EnvVar{{
+		Name: "VAULT_ADDR", Value: "https://vault.example.test",
+	}}}
 	if result := a.Handle(t.Context(), tuf); result != nil {
 		t.Fatalf("create refresh CronJobs: %+v", result)
 	}

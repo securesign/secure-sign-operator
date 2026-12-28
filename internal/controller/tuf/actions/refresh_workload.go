@@ -3,7 +3,6 @@ package actions
 import (
 	"fmt"
 	"path"
-	"reflect"
 
 	rhtasv1 "github.com/securesign/operator/api/v1"
 	"github.com/securesign/operator/internal/controller/traits"
@@ -62,9 +61,13 @@ func buildRefreshCronJob(c client.Client, tuf *rhtasv1.Tuf, name, account string
 		WithVolumes(corev1ac.Volume().WithName(constants.VolumeName).
 			WithPersistentVolumeClaim(corev1ac.PersistentVolumeClaimVolumeSource().WithClaimName(tuf.Status.PvcName)))
 
-	auth, args, err := configureRefreshSigners(pod, container, args, chain, roles)
+	args, usesKMS, err := configureRefreshSigners(pod, container, args, chain, roles)
 	if err != nil {
 		return nil, err
+	}
+	var auth *rhtasv1.Auth
+	if usesKMS {
+		auth = tuf.Spec.Auth
 	}
 	pod.WithContainers(container.WithArgs(args...))
 	job := batchv1ac.JobSpec().WithBackoffLimit(0).WithActiveDeadlineSeconds(15 * 60).
@@ -89,10 +92,10 @@ func buildRefreshCronJob(c client.Client, tuf *rhtasv1.Tuf, name, account string
 	)
 }
 
-func configureRefreshSigners(pod *corev1ac.PodSpecApplyConfiguration, container *corev1ac.ContainerApplyConfiguration, args []string, chain []refreshRole, roles map[refreshRole]*rhtasv1.TufRoleConfig) (*rhtasv1.Auth, []string, error) {
+func configureRefreshSigners(pod *corev1ac.PodSpecApplyConfiguration, container *corev1ac.ContainerApplyConfiguration, args []string, chain []refreshRole, roles map[refreshRole]*rhtasv1.TufRoleConfig) ([]string, bool, error) {
 	secretSources := make(map[string]*corev1ac.SecretProjectionApplyConfiguration)
 	projected := corev1ac.ProjectedVolumeSource()
-	var auth *rhtasv1.Auth
+	var usesKMS bool
 	for _, name := range chain {
 		signer := roles[name].Signer
 		switch {
@@ -108,16 +111,9 @@ func configureRefreshSigners(pod *corev1ac.PodSpecApplyConfiguration, container 
 			args = append(args, "--key", path.Join(refreshKeysPath, fileName))
 		case signer.Kms != nil && signer.KeyRef == nil:
 			args = append(args, "--vault-key", signer.Kms.KeyResource)
-			if signer.Auth != nil {
-				if auth == nil {
-					auth = &rhtasv1.Auth{}
-				}
-				if err := mergeRefreshAuth(auth, signer.Auth); err != nil {
-					return nil, nil, fmt.Errorf("%s signer: %w", name, err)
-				}
-			}
+			usesKMS = true
 		default:
-			return nil, nil, fmt.Errorf("%s signer must set exactly one of keyRef or kms", name)
+			return nil, false, fmt.Errorf("%s signer must set exactly one of keyRef or kms", name)
 		}
 	}
 	if len(secretSources) > 0 {
@@ -134,36 +130,5 @@ func configureRefreshSigners(pod *corev1ac.PodSpecApplyConfiguration, container 
 		pod.WithVolumes(corev1ac.Volume().WithName(refreshKeysVolume).WithProjected(projected))
 		container.WithVolumeMounts(corev1ac.VolumeMount().WithName(refreshKeysVolume).WithMountPath(refreshKeysPath).WithReadOnly(true))
 	}
-	return auth, args, nil
-}
-
-func mergeRefreshAuth(merged, auth *rhtasv1.Auth) error {
-	for _, env := range auth.Env {
-		var found bool
-		for _, existing := range merged.Env {
-			if existing.Name == env.Name {
-				if !reflect.DeepEqual(existing, env) {
-					return fmt.Errorf("conflicting KMS authentication environment variable %s", env.Name)
-				}
-				found = true
-				break
-			}
-		}
-		if !found {
-			merged.Env = append(merged.Env, env)
-		}
-	}
-	for _, ref := range auth.SecretMount {
-		var found bool
-		for _, existing := range merged.SecretMount {
-			if existing.Name == ref.Name {
-				found = true
-				break
-			}
-		}
-		if !found {
-			merged.SecretMount = append(merged.SecretMount, ref)
-		}
-	}
-	return nil
+	return args, usesKMS, nil
 }

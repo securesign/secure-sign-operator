@@ -42,6 +42,9 @@ type TufSpec struct {
 	// Secret object reference that will hold you repository root keys. This parameter will be used only with operator-managed repository.
 	// +optional
 	RootKeySecretRef *LocalObjectReference `json:"rootKeySecretRef,omitempty"`
+	// Auth configures credentials shared by KMS signers in a metadata refresh job.
+	// +optional
+	Auth *Auth `json:"auth,omitempty"`
 	// Metadata configures signing and scheduled renewal of repository metadata.
 	// +optional
 	Metadata *TufMetadataConfig `json:"metadata,omitempty"`
@@ -132,8 +135,6 @@ type TufSigner struct {
 	KeyRef *SecretKeySelector `json:"keyRef,omitempty"`
 	// +optional
 	Kms *KMS `json:"kms,omitempty"`
-	// +optional
-	Auth *Auth `json:"auth,omitempty"`
 }
 
 // TrustRootBinding identifies a component's service binding and, optionally, a
